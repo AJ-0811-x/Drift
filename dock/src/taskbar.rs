@@ -164,7 +164,9 @@ pub fn open_start(screen: isize) {
 
 /// Opens the notifications and the calendar on this screen, or closes them.
 pub fn open_calendar(screen: isize) {
-    open(screen, (UIA_ClassNamePropertyId, "SystemTray.OmniButtonLeft"), |_| crate::apps::windows_key('N'));
+    open(screen, (UIA_ClassNamePropertyId, "SystemTray.OmniButtonLeft"), |_| {
+        crate::apps::windows_key('N');
+    });
 }
 
 /// Opens the panel of Wi-Fi, sound and battery on this screen, or closes it. Windows opens it on the main screen only, and the taskbars of
@@ -178,8 +180,7 @@ pub fn open_signs(screen: isize, top: i32) {
         (String::from_utf16_lossy(&class[..n]) == "ControlCenterWindow").then_some(front)
     };
     let closes = panel().is_some();
-    crate::apps::windows_key('A');
-    if closes || screen == unsafe { MonitorFromWindow(first() as HWND, MONITOR_DEFAULTTONEAREST) } as isize {
+    if !crate::apps::windows_key('A') || closes || screen == unsafe { MonitorFromWindow(first() as HWND, MONITOR_DEFAULTTONEAREST) } as isize {
         return;
     }
     std::thread::spawn(move || {

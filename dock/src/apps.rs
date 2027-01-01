@@ -43,7 +43,7 @@ use windows_sys::Win32::{
     Storage::Packaging::Appx::GetApplicationUserModelId,
     System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
     UI::{
-        Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN},
+        Input::KeyboardAndMouse::VK_LWIN,
         Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
         WindowsAndMessaging::*,
     },
@@ -390,7 +390,7 @@ fn icon_at(place: &str) -> Option<Picture> {
 /// The shell says this instead of an icon while another thread is getting the same one. In Windows its name is E_PENDING.
 const NOT_YET: HRESULT = HRESULT(0x8000000A_u32 as i32);
 
-fn known(who: &Who, open: &str, icon: &str, window: isize, most: i32) -> Known {
+pub fn known(who: &Who, open: &str, icon: &str, window: isize, most: i32) -> Known {
     #[cfg(test)]
     if who.id == "slow" {
         thread::sleep(Duration::from_millis(1500));
@@ -645,16 +645,12 @@ pub fn open_bin() {
     open(BIN);
 }
 
-/// Presses the Windows key together with another one: A opens the quick settings, N the notifications and the calendar.
-/// shortcut: while a program that runs as administrator is in front, Windows takes no keys from others and nothing opens. Use another way
-/// when Windows gets an official one.
-pub fn windows_key(with: char) {
-    let key = |code: u16, how: u32| {
-        let ki = KEYBDINPUT { wVk: code, dwFlags: how, ..Default::default() };
-        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
-    };
-    let keys = [key(VK_LWIN, 0), key(with as u16, 0), key(with as u16, KEYEVENTF_KEYUP), key(VK_LWIN, KEYEVENTF_KEYUP)];
-    unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) };
+/// Presses the Windows key together with another one: A opens the quick settings, N the notifications and the calendar. False when it did not.
+/// shortcut: while a program that runs as administrator is in front, Windows takes no keys from others and nothing opens. To change that, open
+/// them without keys.
+pub fn windows_key(with: char) -> bool {
+    assert!(!cfg!(test), "no test may press real keys");
+    drift_common::keys::press(&[VK_LWIN, with as u16]).is_ok()
 }
 
 /// For the tests of the dock: apps and windows that are not there. While OPEN has something, nobody asks Windows.

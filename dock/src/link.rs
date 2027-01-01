@@ -4,7 +4,7 @@ use crate::{
     app::{self, send},
     open_process,
     settings::{save_shows, saved_shows, words},
-    window::{Msg, Now, Tell, Window},
+    window::{self, Msg, Now, Tell, Window},
 };
 use drift_common::{
     changes::{listed, wide, Changes},
@@ -50,7 +50,7 @@ struct There {
 
 impl There {
     fn look(&self) -> Now {
-        let trial = saved_trial(&self.dir);
+        let (trial, buttons) = (saved_trial(&self.dir), drift_island::own::saved(&self.dir));
         Now {
             until: trial.as_ref().map(|t| app::clock(t.until)),
             wish: trial.map_or_else(|| saved_wish(&self.dir), |t| t.wish),
@@ -58,6 +58,9 @@ impl There {
             changed: listed(&self.dir.join("taskbar-changes.json")),
             shows: saved_shows(&self.dir),
             calendars: drift_island::calendars(),
+            lost: buttons.as_ref().err().copied(),
+            buttons: buttons.unwrap_or_default(),
+            dir: Some(self.dir.clone()),
         }
     }
 
@@ -103,6 +106,11 @@ impl There {
                 drift_island::remove_calendar(&name)?;
                 done(send(app::ISLAND, 0, 0, 10_000), "The island does not answer. Try again")
             }
+            Tell::Buttons(..) => {
+                window::buttons::tell(&self.dir, &tell)?;
+                done(send(app::ISLAND, 0, 0, 10_000), "The island does not answer. Try again")
+            }
+            Tell::Try(_) => window::buttons::tell(&self.dir, &tell),
             Tell::Steps => {
                 app::recovery();
                 Ok(())

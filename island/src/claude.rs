@@ -1,6 +1,11 @@
 //! What Claude does in T3 Code, read from its log folder: a turn ended, a question waits, how much of the week is used.
 //! Windows tells when the folder changes, so there is no timer. Permission prompts are not in the log in a form we know.
 //! T3's database says who started a turn: "finished" is only told for what the person wrote, not for timers, wake-ups or agents.
+mod team;
+pub use team::{look, made_up, Chat, Project};
+#[cfg(test)]
+pub use team::worst;
+
 use crate::{now::News, window::Tell};
 use std::{collections::HashMap, fs::File, io::*, os::windows::ffi::OsStrExt, path::{Path, PathBuf}};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -151,12 +156,16 @@ impl Process {
     }
 }
 
-/// The running T3 Code, from the file it writes when it starts. A younger process with that number is another program.
+/// The running T3 Code, from the file it writes when it starts.
 fn t3(userdata: &Path) -> Option<Process> {
     let file = userdata.join("server-runtime.json");
     let about: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
     let written = std::fs::metadata(&file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-    let number = u32::try_from(about["pid"].as_u64()?).ok()?;
+    alive(u32::try_from(about["pid"].as_u64()?).ok()?, written)
+}
+
+/// The process with this number, when it runs and is not younger than what was written about it (seconds since 1970).
+fn alive(number: u32, written: u64) -> Option<Process> {
     unsafe {
         let process = Process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, number).ok()?);
         let [mut begin, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
@@ -181,13 +190,17 @@ struct Places {
     lists: Vec<PathBuf>,
 }
 
-pub fn watch(tell: Tell) {
-    let Some(home) = std::env::var_os("USERPROFILE") else { return };
+fn places() -> Option<Places> {
+    let home = std::env::var_os("USERPROFILE")?;
     // In the settings folder, or beside the program, where the person can see it.
     let program = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
     let lists = [drift_common::data_dir(), program].into_iter().flatten().map(|d| d.join("team.json")).collect();
     let userdata = PathBuf::from(home).join(r".t3\userdata");
-    let places = Places { database: userdata.join("statev2.sqlite"), userdata, lists };
+    Some(Places { database: userdata.join("statev2.sqlite"), userdata, lists })
+}
+
+pub fn watch(tell: Tell) {
+    let Some(places) = places() else { return };
     let send = move |u: Update| {
         tell.tell(move |core| {
             // Kept also while switched off, so that switching it on shows what is true now.
@@ -334,39 +347,53 @@ mod tests {
         assert_eq!(read(a, r#"{"text":"\"type\":\"result\","}"#, &mut open), None, "quoted words are escaped");
     }
 
-    fn folder(name: &str) -> PathBuf {
+    pub fn folder(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("drift-claude-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(folder.join(r"logs\provider")).unwrap();
         folder
     }
 
-    #[test]
-    fn finished_is_only_for_what_the_person_wrote() {
-        let database = folder("who").join("statev2.sqlite");
+    type Close = unsafe extern "system" fn(*mut c_void) -> c_int;
+    /// Closed when it is dropped.
+    pub struct Db(*mut c_void, Close);
+
+    impl Drop for Db {
+        fn drop(&mut self) {
+            unsafe { (self.1)(self.0) };
+        }
+    }
+
+    /// A made-up database that is open, as it is while T3 Code runs.
+    pub fn database(file: &Path, make: PCSTR) -> Db {
         type Open = unsafe extern "system" fn(*const u8, *mut *mut c_void, c_int, *const c_char) -> c_int;
         type Exec = unsafe extern "system" fn(*mut c_void, *const u8, *const c_void, *const c_void, *const c_void) -> c_int;
-        type Close = unsafe extern "system" fn(*mut c_void) -> c_int;
-        let file = CString::new(database.to_str().unwrap()).unwrap();
-        let make = s!("PRAGMA journal_mode=wal;
-            CREATE TABLE orchestration_v2_projection_threads(thread_id);
-            CREATE TABLE orchestration_v2_projection_runs(thread_id, ordinal, status, payload_json);
-            CREATE TABLE orchestration_v2_projection_messages(message_id, payload_json);
-            INSERT INTO orchestration_v2_projection_threads VALUES ('mcp:launch:a'), ('b');
-            INSERT INTO orchestration_v2_projection_messages VALUES ('p', '{\"createdBy\":\"user\"}'), ('g', '{\"createdBy\":\"agent\"}');
-            INSERT INTO orchestration_v2_projection_runs VALUES ('mcp:launch:a', 1, 'completed', '{\"userMessageId\":\"g\"}'), ('mcp:launch:a', 2, 'completed', '{\"userMessageId\":\"p\"}'),
-                ('b', 1, 'completed', '{\"userMessageId\":\"p\"}'), ('b', 2, 'completed', '{\"userMessageId\":\"g\"}');");
+        let file = CString::new(file.to_str().unwrap()).unwrap();
         unsafe {
             let (open, exec, close): (Open, Exec, Close) =
                 (sqlite(s!("sqlite3_open_v2")).unwrap(), sqlite(s!("sqlite3_exec")).unwrap(), sqlite(s!("sqlite3_close_v2")).unwrap());
             let mut db = std::ptr::null_mut();
             assert_eq!(open(file.as_ptr().cast(), &mut db, 6, std::ptr::null()), 0);
             assert_eq!(exec(db, make.0, std::ptr::null(), std::ptr::null(), std::ptr::null()), 0);
-            assert!(!by_person(&database, "none"));
-            assert!(by_person(&database, "mcp-launch-a"), "the last turn counts");
-            assert!(!by_person(&database, "b"), "an agent or a wake-up started it");
-            close(db);
+            Db(db, close)
         }
+    }
+
+    #[test]
+    fn finished_is_only_for_what_the_person_wrote() {
+        let database = folder("who").join("statev2.sqlite");
+        let db = self::database(&database, s!("PRAGMA journal_mode=wal;
+            CREATE TABLE orchestration_v2_projection_threads(thread_id);
+            CREATE TABLE orchestration_v2_projection_runs(thread_id, ordinal, status, payload_json);
+            CREATE TABLE orchestration_v2_projection_messages(message_id, payload_json);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('mcp:launch:a'), ('b');
+            INSERT INTO orchestration_v2_projection_messages VALUES ('p', '{\"createdBy\":\"user\"}'), ('g', '{\"createdBy\":\"agent\"}');
+            INSERT INTO orchestration_v2_projection_runs VALUES ('mcp:launch:a', 1, 'completed', '{\"userMessageId\":\"g\"}'), ('mcp:launch:a', 2, 'completed', '{\"userMessageId\":\"p\"}'),
+                ('b', 1, 'completed', '{\"userMessageId\":\"p\"}'), ('b', 2, 'completed', '{\"userMessageId\":\"g\"}');"));
+        assert!(!by_person(&database, "none"));
+        assert!(by_person(&database, "mcp-launch-a"), "the last turn counts");
+        assert!(!by_person(&database, "b"), "an agent or a wake-up started it");
+        drop(db);
         assert!(!by_person(&database, "mcp-launch-a"), "closed: nothing is opened, so nothing is made there");
     }
 

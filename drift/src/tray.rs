@@ -342,6 +342,17 @@ mod tests {
             assert!(Instant::now() < end, "the wallpaper did not start");
             thread::sleep(Duration::from_millis(50));
         }
+        // The note is written a moment before the window is there that hears of the end.
+        unsafe extern "system" fn other(w: HWND, id: LPARAM) -> BOOL {
+            let (mut of, mut class) = (0, [0; 32]);
+            GetWindowThreadProcessId(w, Some(&mut of));
+            let n = GetClassNameW(w, &mut class) as usize;
+            (of != id.0 as u32 || String::from_utf16_lossy(&class[..n]) != "Drift background").into()
+        }
+        while unsafe { EnumWindows(Some(other), LPARAM(drift.0.id() as isize)) }.is_ok() {
+            assert!(Instant::now() < end, "no window hears that Windows ends");
+            thread::sleep(Duration::from_millis(20));
+        }
         // Windows tells every hidden window that it ends, and then ends the program.
         unsafe extern "system" fn tell(w: HWND, id: LPARAM) -> BOOL {
             let mut of = 0;

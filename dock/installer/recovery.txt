@@ -36,7 +36,8 @@ It still starts with the computer
 You want your choices and pinned apps gone
    Press Windows key + R, paste %LOCALAPPDATA%\app.drift.wallpaper and press
    Enter. Quit Drift Taskbar first, then delete taskbar.json, dock.json,
-   island.json, island-muted.json and both files called taskbar-changes.
+   island.json, island-muted.json, island-buttons.dat, the folder island-icons
+   and both files called taskbar-changes.
    Some of them may not be there. This cannot be undone.
    The other files there belong to Drift, the wallpaper app.
 

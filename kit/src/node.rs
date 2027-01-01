@@ -25,6 +25,10 @@ pub trait Win<M> {
     fn reveal(&mut self, key: &str);
     /// The normal window of Windows for choosing a file. `kinds`: "Video or picture", ["mp4", "jpg"].
     fn pick_file(&mut self, kinds: &str, endings: &[&str]) -> Option<std::path::PathBuf>;
+    /// The same for a folder.
+    fn pick_folder(&mut self) -> Option<std::path::PathBuf> {
+        None
+    }
     /// The key of the node that has the keyboard, or of the nearest one around it that has a key. Empty: none.
     fn focused(&self) -> String;
     /// The mouse is over the node with this key.

@@ -39,12 +39,13 @@ const MINUTE: u64 = 60_000;
 const TIME: u64 = 1_798_363_320_000;
 
 /// Something of everything. All names are invented.
-fn full() -> Now {
+pub fn full() -> Now {
     let picture = Arc::new(cover());
     Now {
         muted: false, battery_first: false, deaf: false,
         waiting: false,
         week: None,
+        team: None,
         time: TIME,
         call: Some(Call { app: "Zoom".into(), since: TIME - 754_000, window: 1, ..Call::default() }),
         meetings: vec![Meeting { title: "Design review".into(), start: TIME + 8 * MINUTE, end: TIME + 38 * MINUTE, join: Some("https://meet.google.com/abc-defg-hij".into()) }],
@@ -68,6 +69,7 @@ fn full() -> Now {
         news: None,
         heat: Some((54, TIME)),
         battery: Some(76),
+        own: vec![],
     }
 }
 
@@ -78,7 +80,7 @@ fn pill(artist: &Artist, face: Face, form: Form) -> Picture {
     stage.show(0.0, form, Some(face), None, false);
     let mut p = Picture::new(stage.w, stage.h);
     stage.draw(1.0, 0.3, true, &mut p);
-    let ([left, top], tiny) = (stage.hit(1.0, 0.0, 0.0).1, matches!(form, Form::Tiny(_) | Form::Line));
+    let ([left, top], tiny) = (stage.hit(1.0, 0.0, 0.0).1, matches!(form, Form::Tiny(_) | Form::Line | Form::Brief(..)));
     let mut cut = Picture::new(w + if tiny { artist.px(24.0) } else { 2 }, h + 2);
     cut.lay(&p, (cut.w - w) / 2 - left as i32, if tiny { 0 } else { 1 - top as i32 }, 1.0);
     cut
@@ -261,6 +263,32 @@ fn slice_2() {
     save("claude", &all);
 }
 
+/// What Claude says, with its cross at rest and under the mouse, over a light and a dark bar.
+#[test]
+#[ignore = "writes pictures into design/out/island"]
+fn finished() {
+    let list = [
+        (News::Finished("Website".into()), None),
+        (News::Finished("Website".into()), Some((Act::Close, false))),
+        (News::Finished(String::new()), None),
+        (News::Finished("Quarterly planning notes".into()), None),
+        (News::Asks("Website".into()), None),
+    ];
+    for (scale, size) in [(1.0, "100"), (1.5, "150"), (2.0, "200")] {
+        let artist = Artist::new(scale).unwrap();
+        let px = |v: f32| artist.px(v);
+        let mut all = Picture::new(px(600.0), px(48.0 * list.len() as f32));
+        for (column, bar) in [0xffde_e1e6, 0xff35_363a].into_iter().enumerate() {
+            all.round_box([300.0 * scale * column as f32, 0.0, 300.0 * scale, all.h as f32], 0.0, bar);
+            for (row, (news, press)) in list.iter().enumerate() {
+                let p = state(&artist, &Now { news: Some(news.clone()), ..full() }, Form::News, *press);
+                all.lay(&p, px(300.0) * column as i32 + (px(300.0) - p.w) / 2, px(48.0 * row as f32 + 5.0), 1.0);
+            }
+        }
+        save(&format!("finished-{}-{size}", std::env::var("CARDS").unwrap_or("now".into())), &all);
+    }
+}
+
 /// Everything hangs from the edge, the time beside music and microphone, and the quick tools.
 #[test]
 #[ignore]
@@ -287,6 +315,36 @@ fn slice_3() {
         y += p.h + px(24.0);
     }
     save("edge", &all);
+}
+
+/// The line at rest, in a call, and muted. Below the panel of a call in which the person muted in the app.
+#[test]
+#[ignore]
+fn muted_line() {
+    let artist = Artist::new(2.0).unwrap();
+    let px = |v: f32| artist.px(v);
+    let call = |quiet| crate::now::Call { app: "Microsoft Teams".into(), since: drift_common::now() - 3_725_000, quiet, ..Default::default() };
+    let now = |quiet| Now { call: Some(call(quiet)), ..Now::default() };
+    let lost = || Now { call: Some(crate::now::Call { app: "Google Meet".into(), lost: true, ..call(Some(true)) }), ..Now::default() };
+    let list = [
+        state(&artist, &Now::default(), Form::Line, None),
+        state(&artist, &now(Some(false)), Form::Tiny(Thing::Call), None),
+        state(&artist, &now(Some(true)), Form::Tiny(Thing::Call), None),
+        state(&artist, &now(Some(true)), Form::Small(Thing::Call, None), None),
+        state(&artist, &now(Some(true)), Form::Large(Thing::Call), None),
+        state(&artist, &lost(), Form::Tiny(Thing::Call), None),
+        state(&artist, &lost(), Form::Small(Thing::Call, None), None),
+        state(&artist, &lost(), Form::Large(Thing::Call), None),
+        state(&artist, &Now { call: Some(crate::now::Call { app: "Google Meet".into(), blind: true, ..call(None) }), ..Now::default() }, Form::Large(Thing::Call), None),
+    ];
+    let mut all = Picture::new(px(460.0), list.iter().map(|p| p.h + px(24.0)).sum::<i32>() + px(12.0));
+    all.px.fill(0xff9f_b0c4);
+    let mut y = px(12.0);
+    for p in &list {
+        all.lay(p, (all.w - p.w) / 2, y, 1.0);
+        y += p.h + px(24.0);
+    }
+    save("muted", &all);
 }
 
 /// The invented cover as a file, to try the island with a player.
@@ -348,4 +406,222 @@ fn film() {
         }
     }
     println!("one frame takes {:.2} ms", spent.as_secs_f32() * 1000.0 / 300.0);
+}
+
+/// The button in the tools and the chart: some projects, one, none at work, and the worst case. And how long the largest takes.
+#[test]
+#[ignore]
+fn team() {
+    use crate::claude::{made_up, worst};
+    for scale in [1.0, 1.5] {
+        let mut artist = Artist::new(scale).unwrap();
+        let name = |what: &str| format!("team-{what}-{}", (scale * 100.0) as i32);
+        let mut now = Now { week: Some((62, u64::MAX)), team: Some(made_up(TIME)), ..full() };
+        save(&name("tools"), &state(&artist, &now, Form::Tools, Some((Act::Chart, false))));
+        let show = |artist: &Artist, now: &Now, what: &str| {
+            let start = std::time::Instant::now();
+            let face = artist.main(Form::Chart, now, None).unwrap();
+            let made = start.elapsed();
+            let (w, h) = (face.picture.w, face.picture.h);
+            let mut stage = Stage::new(scale);
+            stage.room(Some(&face));
+            stage.show(0.0, Form::Chart, Some(face), None, false);
+            let mut p = Picture::new(stage.w, stage.h);
+            let start = std::time::Instant::now();
+            stage.draw(1.0, 0.0, true, &mut p);
+            println!("{}: {w} x {h}, made in {made:?}, a frame in {:?}", name(what), start.elapsed());
+            p.px.iter_mut().for_each(|c| *c = over(0xff8a_94a0, *c | 0xff00_0000, (*c >> 24) as f32 / 255.0));
+            save(&name(what), &p);
+        };
+        show(&artist, &now, "chart");
+        let quiet = |n: usize| made_up(TIME).into_iter().filter(|p| !p.leads).take(n).map(|mut p| { p.chats.clear(); p }).collect();
+        now.team = Some(quiet(5));
+        show(&artist, &now, "quiet");
+        now.team = Some(made_up(TIME).into_iter().filter(|p| !p.leads).take(1).collect());
+        show(&artist, &now, "one");
+        now.team = Some(made_up(TIME).into_iter().filter(|p| !p.leads).take(2).collect());
+        show(&artist, &now, "two");
+        now.team = Some(worst(TIME));
+        show(&artist, &now, "worst");
+        artist.screen = [1880.0, 1000.0];
+        show(&artist, &now, "worst-large-screen");
+    }
+}
+
+/// The quick tools with own buttons: none, one, six, the worst names, the mouse on one, and what the island says after a press.
+#[test]
+#[ignore = "writes pictures into design/out/island"]
+fn own_buttons() {
+    for (scale, name) in [(1.0, "own-100"), (1.5, "own-150")] {
+        let artist = Artist::new(scale).unwrap();
+        let px = |v: f32| artist.px(v);
+        let mut list = vec![];
+        let mut add = |now: &Now, press| list.push(state(&artist, now, Form::Tools, press));
+        let mut now = full();
+        add(&now, None);
+        now.own = crate::own::invented(1);
+        add(&now, None);
+        now.own = crate::own::invented(6);
+        now.own[1].icon = Some(cover());
+        add(&now, Some((Act::Own(3), false)));
+        now.week = Some((82, u64::MAX));
+        for (tile, name) in now.own.iter_mut().zip(["WWWWWWWWWWWWWWWWWWWWWWWW", "i", "Besprechungsnotizen 2027", "\u{4f1a}\u{8bae}\u{8bb0}\u{5f55}\u{548c}\u{65e5}\u{7a0b}", "\u{645}\u{644}\u{627}\u{62d}\u{638}\u{627}\u{62a}", "Fotos \u{1f4f7}"]) {
+            tile.name = name.into();
+        }
+        add(&now, Some((Act::Own(1), true)));
+        for (name, said, bad) in [("Backup", "Started", false), ("Backup", "Ended with an error", true), ("WWWWWWWWWWWWWWWWWWWWWWWW", "Not found. Was it moved or deleted?", true), ("Notes", "Not while Drift runs as administrator", true)] {
+            now.news = Some(News::Own(name.into(), said, bad));
+            list.push(state(&artist, &now, Form::News, None));
+        }
+        let mut all = Picture::new(px(480.0), list.iter().map(|p| p.h + px(20.0)).sum::<i32>() + px(20.0));
+        all.px.fill(0xff9f_b0c4);
+        let mut y = px(20.0);
+        for p in &list {
+            all.lay(p, (all.w - p.w) / 2, y, 1.0);
+            y += p.h + px(20.0);
+        }
+        save(name, &all);
+    }
+}
+
+/// The open island with everything, with the longest of everything, and with each part missing.
+#[test]
+#[ignore = "writes pictures into design/out/island"]
+fn open_island() {
+    for (scale, name) in [(1.0, "open-100"), (1.5, "open-150")] {
+        let artist = Artist::new(scale).unwrap();
+        let px = |v: f32| artist.px(v);
+        let everything = || Now { week: Some((62, u64::MAX)), team: Some(crate::claude::made_up(TIME)), own: crate::own::invented(6), ..full() };
+        let mut worst = Now { week: Some((100, u64::MAX)), team: Some(crate::claude::worst(TIME)), ..everything() };
+        worst.own.iter_mut().for_each(|t| t.name = "WWWWWWWWWWWWWWWWWWWWWWWW".into());
+        let list: Vec<Picture> = [
+            everything(),
+            worst,
+            Now { own: vec![], ..everything() },
+            Now { team: None, ..everything() },
+            Now { week: None, ..everything() },
+            Now { week: None, team: None, ..everything() },
+            Now { time: TIME, ..Now::default() },
+        ]
+        .iter()
+        .map(|now| state(&artist, now, Form::Tools, None))
+        .collect();
+        let mut all = Picture::new(px(480.0), list.iter().map(|p| p.h + px(20.0)).sum::<i32>() + px(20.0));
+        all.px.fill(0xff9f_b0c4);
+        let mut y = px(20.0);
+        for p in &list {
+            all.lay(p, (all.w - p.w) / 2, y, 1.0);
+            y += p.h + px(20.0);
+        }
+        save(name, &all);
+    }
+}
+
+/// Every opened card over the tabs of a browser, with its name, light and dark. The name of the file comes from CARDS.
+#[test]
+#[ignore = "writes pictures into design/out/island"]
+fn cards() {
+    let call = |c: Call| Now { call: Some(Call { app: "Google Meet".into(), since: TIME - 1_865_000, window: 1, ..c }), ..full() };
+    let long = "Quarterly planning with the whole Lisbon team";
+    let song = Music { title: "Rain on a tin roof, two hours of quiet for work and sleep".into(), artist: "Fieldnotes and the Long Weather".into(), ..full().music.unwrap() };
+    let list = [
+        ("Call", call(Call::default()), Thing::Call),
+        ("Muted in the app", call(Call { quiet: Some(true), ..Call::default() }), Thing::Call),
+        ("Was muted, not seen now", call(Call { quiet: Some(true), lost: true, ..Call::default() }), Thing::Call),
+        ("Off for all apps", Now { muted: true, ..call(Call { muted: true, ..Call::default() }) }, Thing::Call),
+        ("Meeting", full(), Thing::Meeting),
+        ("Long title", Now { meetings: vec![Meeting { title: long.into(), start: TIME + 10 * MINUTE, ..full().meetings.remove(0) }], ..full() }, Thing::Meeting),
+        ("Timer", full(), Thing::Timer),
+        ("Time is up", Now { timer: Some(Timer { end: TIME, paused: None, whole: 600_000, told: false }), ..full() }, Thing::Timer),
+        ("Copying", full(), Thing::Copying),
+        ("Music", full(), Thing::Music),
+        ("Long title, no length", Now { music: Some(Music { length: 0, can: [false, true, false], ..song }), ..full() }, Thing::Music),
+        ("Microphone in use", Now { uses: Uses { microphone: Some("Voice Recorder".into()), camera: None }, ..full() }, Thing::Privacy),
+        ("Both in use", Now { uses: Uses { microphone: Some("Camera".into()), camera: Some("Camera".into()) }, ..full() }, Thing::Privacy),
+    ];
+    for (scale, size) in [(1.0, "100"), (1.5, "150")] {
+        let artist = Artist::new(scale).unwrap();
+        let (px, s, pen) = (|v: f32| artist.px(v), scale, Pen::new().unwrap());
+        let (wide, high) = (560.0, 150.0);
+        let mut all = Picture::new(px(2.0 * wide), px(high * list.len() as f32));
+        for (column, [bar, tab, ink]) in [[0xffde_e1e6, 0xffff_ffff, 0xff3c_4043], [0xff20_2124, 0xff35_363a, 0xffe8_eaed]].into_iter().enumerate() {
+            for (row, (what, now, thing)) in list.iter().enumerate() {
+                let (left, top) = (column as f32 * wide * s, row as f32 * high * s);
+                all.round_box([left, top, wide * s, 38.0 * s], 0.0, bar);
+                all.round_box([left, top + 36.0 * s, wide * s, (high - 36.0) * s], 0.0, tab);
+                for (i, tab_name) in ["Inbox", "Holiday plans", "Recipes for two", "Weather"].iter().enumerate() {
+                    let x = left + (4.0 + 138.0 * i as f32) * s;
+                    if i == 1 {
+                        all.round_box([x, top + 6.0 * s, 134.0 * s, 34.0 * s], 8.0 * s, tab);
+                    }
+                    pen.words(tab_name, 12.0 * s, 400, px(110.0)).draw(&mut all, x as i32 + px(14.0), top as i32 + px(21.0), ink);
+                }
+                pen.words(what, 11.0 * s, 400, px(95.0)).draw(&mut all, left as i32 + px(6.0), top as i32 + px(138.0), ink);
+                let p = state(&artist, now, Form::Large(*thing), None);
+                all.lay(&p, left as i32 + (px(wide) - p.w) / 2, top as i32 + px(6.0), 1.0);
+            }
+        }
+        save(&format!("cards-{}-{size}", std::env::var("CARDS").unwrap_or("now".into())), &all);
+    }
+}
+
+/// What runs, in words over title bars with the tabs of a browser: every activity, two at once and the longest of each.
+#[test]
+#[ignore = "writes pictures into design/out/island"]
+fn over_windows() {
+    use Bit::{Needs, Runs};
+    let long = || Music { title: "Rain on a tin roof, two hours of quiet for work and sleep".into(), ..full().music.unwrap() };
+    let timer = |end, whole| Some(Timer { end: TIME + end, paused: None, whole, told: false });
+    let muted = || Now { muted: true, call: Some(Call { muted: true, ..full().call.unwrap() }), ..full() };
+    let lost = || Now { call: Some(Call { quiet: Some(true), lost: true, ..full().call.unwrap() }), ..full() };
+    let tiny = Form::Tiny(Thing::Call);
+    let list: [(Now, Form); 24] = [
+        (lost(), Form::Brief(Runs(Thing::Call), None)),
+        (lost(), Form::Brief(Runs(Thing::Timer), None)),
+        (lost(), Form::Brief(Runs(Thing::Timer), Some(Runs(Thing::Call)))),
+        (full(), tiny),
+        (muted(), tiny),
+        (lost(), tiny),
+        (full(), Form::Brief(Runs(Thing::Timer), None)),
+        (full(), Form::Brief(Runs(Thing::Call), None)),
+        (muted(), Form::Brief(Runs(Thing::Call), None)),
+        (full(), Form::Brief(Runs(Thing::Copying), None)),
+        (full(), Form::Brief(Runs(Thing::Meeting), None)),
+        (full(), Form::Brief(Runs(Thing::Music), None)),
+        (full(), Form::Brief(Runs(Thing::Privacy), None)),
+        (Now { uses: Uses { microphone: None, camera: Some("Camera".into()) }, ..full() }, Form::Brief(Runs(Thing::Privacy), None)),
+        (full(), Form::Brief(Needs, None)),
+        (Now { timer: timer(7_199_000, 7_200_000), ..full() }, Form::Brief(Runs(Thing::Timer), None)),
+        (Now { timer: timer(0, 60_000), ..full() }, Form::Brief(Runs(Thing::Timer), None)),
+        (Now { call: Some(Call { since: TIME - 7_199_000, ..full().call.unwrap() }), ..full() }, Form::Brief(Runs(Thing::Call), Some(Needs))),
+        (Now { music: Some(long()), ..full() }, Form::Brief(Runs(Thing::Music), None)),
+        (full(), Form::Brief(Runs(Thing::Timer), Some(Runs(Thing::Copying)))),
+        (full(), Form::Brief(Needs, Some(Runs(Thing::Privacy)))),
+        (muted(), Form::Brief(Runs(Thing::Call), Some(Runs(Thing::Music)))),
+        (Now { deaf: false, muted: true, call: None, ..full() }, Form::Brief(Runs(Thing::Timer), Some(Runs(Thing::Music)))),
+        (Now::default(), Form::Line),
+    ];
+    for (scale, name) in [(1.0, "brief-100"), (1.5, "brief-150")] {
+        let artist = Artist::new(scale).unwrap();
+        let (px, s, pen) = (|v: f32| artist.px(v), scale, Pen::new().unwrap());
+        let (wide, high) = (620.0, 52.0);
+        let mut all = Picture::new(px(2.0 * wide), px(high * list.len() as f32));
+        for (column, [bar, tab, ink]) in [[0xffde_e1e6, 0xffff_ffff, 0xff3c_4043], [0xff20_2124, 0xff35_363a, 0xffe8_eaed]].into_iter().enumerate() {
+            for (row, (now, form)) in list.iter().enumerate() {
+                let (left, top) = (column as f32 * wide * s, row as f32 * high * s);
+                all.round_box([left, top, wide * s, 38.0 * s], 0.0, bar);
+                all.round_box([left, top + 36.0 * s, wide * s, 16.0 * s], 0.0, tab);
+                for (i, tab_name) in ["Inbox", "Holiday plans", "Recipes for two", "Weather"].iter().enumerate() {
+                    let x = left + (10.0 + 140.0 * i as f32) * s;
+                    if i == 1 {
+                        all.round_box([x, top + 6.0 * s, 136.0 * s, 34.0 * s], 8.0 * s, tab);
+                    }
+                    pen.words(tab_name, 12.0 * s, 400, px(110.0)).draw(&mut all, x as i32 + px(14.0), top as i32 + px(21.0), ink);
+                }
+                let p = state(&artist, now, *form, None);
+                all.lay(&p, left as i32 + (px(wide) - p.w) / 2, top as i32, 1.0);
+            }
+        }
+        save(name, &all);
+    }
 }

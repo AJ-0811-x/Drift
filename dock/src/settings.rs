@@ -337,6 +337,8 @@ mod tests {
         let mine = Shows { music: false, meeting: true, ..Shows::default() };
         save_shows(&dir, &mine).unwrap();
         assert_eq!(saved_shows(&dir), mine);
+        std::fs::write(dir.join("island.json"), r#"{"music":false}"#).unwrap();
+        assert!(saved_shows(&dir).details, "on for somebody who comes from an older version");
         std::fs::write(dir.join("island.json"), r#"{"music":fal"#).unwrap();
         assert_eq!(saved_shows(&dir), Shows::default());
         save_shows(&dir, &mine).unwrap();

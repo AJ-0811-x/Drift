@@ -2,9 +2,14 @@
 //! true, and passes on what the person wants.
 use crate::settings::{missing, Word, PARTS};
 use drift_common::{changes::What, Wish, LOOKS, TRY_MINUTES};
-use drift_island::{Settings as Shows, Thing as Runs};
+use drift_island::{
+    own::{Own, What as Does},
+    Settings as Shows, Thing as Runs,
+};
 use drift_kit::*;
 use std::{sync::Arc, thread};
+
+pub mod buttons;
 
 const SIDE: f32 = 200.0;
 const SLIM: f32 = 56.0;
@@ -27,7 +32,7 @@ const THINGS: [Thing; 8] = [
     ("Battery and charger", "", |s| vec![&mut s.battery]),
     ("Bluetooth devices", "When one connects", |s| vec![&mut s.bluetooth]),
     ("Copying files", "How far it is", |s| vec![&mut s.copying]),
-    ("Calls", "How long it takes, and a button for your microphone", |s| vec![&mut s.call]),
+    ("Calls", "Its time and a mute button. It looks for the tab of the call", |s| vec![&mut s.call]),
     ("Microphone and camera", "A dot while an app uses them", |s| vec![&mut s.privacy]),
 ];
 
@@ -75,6 +80,11 @@ pub struct Now {
     pub shows: Shows,
     /// Names, never the links.
     pub calendars: Vec<String>,
+    /// The own buttons for the island, and whether their file could not be read.
+    pub buttons: Vec<Own>,
+    pub lost: Option<drift_island::own::Lost>,
+    /// Where their icons are. None: no icons.
+    pub dir: Option<std::path::PathBuf>,
 }
 
 /// What the person wants from the dock.
@@ -88,6 +98,9 @@ pub enum Tell {
     Timer(u32),
     AddCalendar { name: String, link: String },
     RemoveCalendar(String),
+    /// All own buttons, and the place of the one that is new or changed.
+    Buttons(Vec<Own>, Option<usize>),
+    Try(Does),
     Steps,
     Quit,
 }
@@ -123,6 +136,7 @@ pub enum Msg {
     Minutes(usize),
     Form(Option<Form>),
     Send,
+    Own(buttons::Do),
     Fade(u64),
 }
 
@@ -153,6 +167,9 @@ pub struct Window {
     pub form: Option<Form>,
     /// The calendar that is being checked right now was cancelled. That cannot be stopped, so it goes again when it comes.
     unwanted: bool,
+    /// An own button that is being made, and all apps to choose from.
+    draft: Option<buttons::Draft>,
+    apps: Option<Vec<(String, String)>>,
     minutes: usize,
     message: Option<String>,
     number: u64,
@@ -160,7 +177,7 @@ pub struct Window {
 
 impl Window {
     pub fn new(link: Link, words: Vec<Word>, now: Now) -> Window {
-        Window { link, words, desktop: String::new(), now, at: At::Taskbar, asked: vec![], asking: None, form: None, unwanted: false, minutes: 2, message: None, number: 0 }
+        Window { link, words, desktop: String::new(), now, at: At::Taskbar, asked: vec![], asking: None, form: None, unwanted: false, draft: None, apps: None, minutes: 2, message: None, number: 0 }
     }
 
     /// What is true, and what was asked for as if it were done already. So a switch never jumps back while the dock works.
@@ -172,6 +189,7 @@ impl Window {
                 Tell::Startup(on) => now.startup = *on,
                 Tell::Shows(shows) => now.shows = shows.clone(),
                 Tell::RemoveCalendar(name) => now.calendars.retain(|c| c != name),
+                Tell::Buttons(all, None) => now.buttons = all.clone(),
                 _ => {}
             }
         }
@@ -242,6 +260,9 @@ impl Page for Window {
                     self.asked.insert(0, Tell::RemoveCalendar(name.clone())); // before all others: the next calendar can have the same name
                 }
                 self.send(win); // the next one that waits. Before anything new comes in below, or that one would go out twice
+                if self.own_done(done.as_ref(), &result, win) {
+                    return;
+                }
                 match (result, done) {
                     _ if unwanted => {}
                     (Ok(()), Some(Tell::AddCalendar { .. })) => {
@@ -306,6 +327,7 @@ impl Page for Window {
                     }
                 }
             }
+            Msg::Own(what) => self.own(what, win),
             Msg::Fade(0) => win.focus("link"),
             Msg::Fade(n) if n == self.number => self.message = None,
             Msg::Fade(_) => {}
@@ -326,6 +348,7 @@ impl Page for Window {
         let mut layers = vec![];
         layers.extend(self.asking.as_ref().and_then(|a| self.question(a)));
         layers.extend(self.form.as_ref().map(|f| self.calendar(f)));
+        layers.extend(self.draft.as_ref().map(|d| self.own_sheet(d)));
         if let Some(text_) = &self.message {
             let node = row([text(text_).lines(3).max_width(480.0)]).pads(16.0, 8.0).min_height(44.0).fill(Fill::Raised).radius(12.0).line().shadow().key("message");
             layers.push(Layer { key: "message".into(), node, place: Place::Bottom, from: String::new(), close: None, modal: false });
@@ -447,7 +470,11 @@ impl Window {
             let shows = now.shows.clone();
             move |which| Msg::Tell(Tell::Shows(Shows { clock_battery: which == 1, ..shows.clone() }))
         });
-        let things = things.chain([line("Beside the time", "", [clock.key("clock")])]);
+        let details = switch(now.shows.details, "Show details over windows", set(Box::new(|s, on| s.details = on))).key("details");
+        let things = things.chain([
+            line("Beside the time", "", [clock.key("clock")]),
+            line("Show details over windows", "A timer shows its time there. Off: only the thin line, if it covers your tabs", [details]),
+        ]);
         // Only what is switched on: "Up" goes past the one above that shows.
         let order = now.shows.order();
         let shown: Vec<usize> = (0..order.len()).filter(|i| switched_on(&now.shows, order[*i])).collect();
@@ -461,7 +488,7 @@ impl Window {
             });
             line(name(*thing), "", up)
         });
-        let rest = [group("What it shows", things.collect()), group("Which goes first", first_of.collect()), group("Meetings", meetings), group("Timer", vec![line("Count down on the island", "", timer)])];
+        let rest = [group("What it shows", things.collect()), self.own_list(now), group("Which goes first", first_of.collect()), group("Meetings", meetings), group("Timer", vec![line("Count down on the island", "", timer)])];
         vec![head("Island"), group("", vec![first]), column(rest).gap(24.0).disabled(!now.shows.on)]
     }
 
@@ -544,9 +571,13 @@ fn group(title: &str, lines: Vec<Node<Msg>>) -> Node<Msg> {
 }
 
 /// A small question in the middle of the window.
-fn panel(title: &str, lines: Vec<Node<Msg>>, foot: Vec<Node<Msg>>, close: Msg) -> Layer<Msg> {
-    let foot = row([space()].into_iter().chain(foot)).gap(8.0).pad_each(0.0, 8.0, 0.0, 0.0);
-    let kids = [text(title).style(Style::Title).lines(0)].into_iter().chain(lines).chain([foot]);
+fn panel(title: &str, mut lines: Vec<Node<Msg>>, foot: Vec<Node<Msg>>, close: Msg) -> Layer<Msg> {
+    lines.push(row([space()].into_iter().chain(foot)).gap(8.0).pad_each(0.0, 8.0, 0.0, 0.0));
+    sheet(title, lines, close)
+}
+
+fn sheet(title: &str, lines: Vec<Node<Msg>>, close: Msg) -> Layer<Msg> {
+    let kids = [text(title).style(Style::Title).lines(0)].into_iter().chain(lines);
     let node = column(kids).gap(12.0).pad(20.0).width(440.0).fill(Fill::Raised).radius(14.0).line().shadow();
     Layer { key: "question".into(), node, place: Place::Centre, from: String::new(), close: Some(close), modal: true }
 }
@@ -559,6 +590,8 @@ mod tests {
         path::{Path, PathBuf},
         sync::mpsc::{channel, Receiver},
     };
+
+    mod buttons;
 
     /// A window that is not there, for the page. It hears what the page tells itself later.
     struct Nowhere(std::sync::mpsc::Sender<Msg>);
@@ -608,6 +641,8 @@ mod tests {
                 Tell::AddCalendar { name, .. } if name == "Calendar" => return (Err("There is no calendar behind this link".into()), now.clone()),
                 Tell::AddCalendar { name, .. } => now.calendars.push(name),
                 Tell::RemoveCalendar(name) => now.calendars.retain(|c| *c != name),
+                Tell::Buttons(all, Some(_)) if all.iter().any(|b| b.name.starts_with("gone")) => return (Err("Not found. Was it moved or deleted?".into()), now.clone()),
+                Tell::Buttons(all, _) => now.buttons = all,
                 _ => {}
             }
             (Ok(()), now.clone())
@@ -724,6 +759,15 @@ mod tests {
         w.update(Msg::Moves(true), &mut win);
         settle(&mut w, &mut win, &heard);
         assert!(w.now.wish.motion && w.now.shows.motion);
+    }
+
+    #[test]
+    fn details_over_windows_can_be_switched_off() {
+        let (mut w, mut win, heard, _) = page(now("glass"));
+        assert!(w.now.shows.details, "on at the start");
+        w.update(Msg::Tell(Tell::Shows(Shows { details: false, ..w.now.shows.clone() })), &mut win);
+        settle(&mut w, &mut win, &heard);
+        assert!(!w.now.shows.details);
     }
 
     /// Pictures of every state, to look at: `design\out\dock\window`.

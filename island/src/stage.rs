@@ -8,7 +8,7 @@ use crate::{
 use std::f32::consts::TAU;
 
 /// The whole room at 100 %: the widest pill with its second piece, and the highest large one with what it swings over.
-const ROOM: [f32; 2] = [440.0, 196.0];
+const ROOM: [f32; 2] = [440.0, 268.0];
 /// From the edge of the screen to the pill, and from the pill to its second piece.
 const GAP: f32 = 8.0;
 /// The tiny piece hangs out of the edge. So much of it is above the screen.
@@ -136,6 +136,22 @@ impl Stage {
         s.top.jump(-px(SMALL) - 1.0);
         s.gap.jump(-px(SMALL));
         s
+    }
+
+    /// Makes room for a face that is larger than the others, or gives it back. Says whether the window changes.
+    pub fn room(&mut self, face: Option<&Face>) -> bool {
+        let [wide, high] = ROOM.map(|v| self.px(v) as i32);
+        let (mut w, mut h) = (self.w.min(wide), self.h.min(high));
+        if let Some(Face { picture: p, .. }) = face {
+            // It stays as large as it is while something shrinks in it. The room beside is the same left and right, so nothing moves by half a pixel.
+            (w, h) = (self.w.max(p.w + self.px(64.0) as i32), self.h.max(p.h + self.px(32.0) as i32));
+            w += (w - wide) % 2;
+        }
+        let other = [w, h] != [self.w, self.h];
+        if other {
+            (self.w, self.h, self.last) = (w, h, None);
+        }
+        other
     }
 
     fn px(&self, v: f32) -> f32 {
@@ -370,7 +386,7 @@ mod tests {
     #[test]
     fn what_shows_hangs_on_the_edge_and_its_buttons_start_below_it() {
         let face = |w, h| Face { picture: Picture::new(w, h), ..Face::default() };
-        for form in [Form::News, Form::Tools, Form::Small(crate::show::Thing::Music, None)] {
+        for form in [Form::News, Form::Tools, Form::Brief(crate::show::Bit::Needs, None), Form::Small(crate::show::Thing::Music, None)] {
             let mut s = Stage::new(1.0);
             s.show(0.0, form, Some(face(200, 60)), None, false);
             assert_eq!((s.main(1.0)[1], s.main(1.0)[3], s.hit(1.0, 220.0, 0.0)), (-4.0, 64.0, (On::Main, [120.0, 0.0])), "{form:?}");

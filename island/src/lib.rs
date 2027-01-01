@@ -5,6 +5,7 @@ mod face;
 mod ical;
 mod now;
 mod overlay;
+pub mod own;
 #[cfg(test)]
 mod pictures;
 mod place;
@@ -53,13 +54,15 @@ pub struct Settings {
     pub clock_battery: bool,
     /// Which goes first when several things run. What is not named keeps its usual place.
     pub order: Vec<Thing>,
+    /// Over a window it says what runs, and is not only a line.
+    pub details: bool,
     /// It moves also when "Animation effects" are off in Windows, as Wish.motion does for the dock.
     pub motion: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { on: true, music: true, volume: true, brightness: true, battery: true, bluetooth: true, copying: true, call: true, meeting: false, timer: true, privacy: true, claude: true, clock_battery: false, order: Vec::new(), motion: false }
+        Settings { on: true, music: true, volume: true, brightness: true, battery: true, bluetooth: true, copying: true, call: true, meeting: false, timer: true, privacy: true, claude: true, clock_battery: false, order: Vec::new(), details: true, motion: false }
     }
 }
 

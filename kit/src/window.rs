@@ -169,7 +169,10 @@ impl<M: Msg> Win<M> for Hand<'_, M> {
         self.shell.ui.borrow_mut().wish_reveal = Some(key.into());
     }
     fn pick_file(&mut self, kinds: &str, endings: &[&str]) -> Option<PathBuf> {
-        pick(self.shell.window.get(), kinds, endings).ok()
+        pick(self.shell.window.get(), Some((kinds, endings))).ok()
+    }
+    fn pick_folder(&mut self) -> Option<PathBuf> {
+        pick(self.shell.window.get(), None).ok()
     }
     fn focused(&self) -> String {
         self.shell.ui.borrow().focused()
@@ -194,13 +197,15 @@ impl<M: Msg> Win<M> for Hand<'_, M> {
     }
 }
 
-/// The window of Windows for choosing a file. It has its own loop of messages: our window only draws itself again meanwhile.
-fn pick(owner: HWND, kinds: &str, endings: &[&str]) -> Result<PathBuf> {
+/// The window of Windows for choosing a file, or without `files` a folder. It has its own loop of messages: our window only draws itself again meanwhile.
+fn pick(owner: HWND, files: Option<(&str, &[&str])>) -> Result<PathBuf> {
     unsafe {
         let ask: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        let (name, all) = (HSTRING::from(kinds), HSTRING::from(endings.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";")));
-        ask.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(all.as_ptr()) }])?;
-        ask.SetOptions(ask.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
+        if let Some((kinds, endings)) = files {
+            let (name, all) = (HSTRING::from(kinds), HSTRING::from(endings.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";")));
+            ask.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(all.as_ptr()) }])?;
+        }
+        ask.SetOptions(ask.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | if files.is_some() { FOS_FILEMUSTEXIST } else { FOS_PICKFOLDERS })?;
         ask.Show(Some(owner))?;
         let name = ask.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let file = PathBuf::from(HSTRING::from_wide(name.as_wide()).to_os_string());

@@ -1,6 +1,8 @@
 //! What Drift and Drift Taskbar share.
 #[cfg(windows)]
 pub mod changes;
+#[cfg(windows)]
+pub mod keys;
 
 use std::{
     io::Write,

@@ -2,6 +2,7 @@
 use crate::{
     draw::{over, Picture},
     show::{Below, Form, Thing},
+    watch::Seen,
     window::Core,
 };
 use std::sync::Arc;
@@ -26,10 +27,140 @@ pub struct Call {
     pub since: u64,
     /// The microphone is off, because the person pressed Mute here.
     pub muted: bool,
+    /// The app uses the microphone, or a browser the camera. While the person is muted in it, it may use none.
+    pub used: bool,
+    /// It uses the microphone.
+    pub speaks: bool,
+    /// It began where nobody could see its buttons, and they were not seen since. Then nobody knows whether the person is muted.
+    pub blind: bool,
+    /// The person is muted in the app itself. None as long as nobody knows.
+    pub quiet: Option<bool>,
+    /// They were muted in the app, but its button cannot be seen now: the window is covered or minimized, or the app does not answer.
+    pub lost: bool,
+    /// At the last look the buttons of the call were there. Then it goes on, also when the app lets go of the microphone.
+    pub seen: bool,
+    /// The page or window of the call is not where it was. When a microphone is used from now on, it is another call.
+    pub doubt: bool,
     /// The window that can be brought to the front. 0 without one.
     pub window: isize,
     /// When the app let go of the microphone. 0 while it runs. It may only have changed to another one.
     pub over: u64,
+    /// The code or the name of the room in Meet, to know the same call again. It stays in memory: never show, write or log it.
+    pub room: Option<String>,
+}
+
+/// So long can a room of Meet be out of our sight and still be the same call.
+const ROOM: u64 = 600_000;
+/// The same without a room, for all other apps. Another microphone, a broken connection or a dialog over the buttons takes some seconds. To hang up,
+/// find the next person and be in a call again takes longer, and that one must begin at 0:00. With a minute two short calls would become one.
+const GONE: u64 = 20_000;
+
+/// A call that is there, or was a short time ago.
+struct Known {
+    app: String,
+    by: String,
+    /// Every code and name that its page showed, the newest last.
+    rooms: Vec<String>,
+    since: u64,
+    /// When it was there for the last time, and when that was sure, so not only its page out of sight.
+    last: u64,
+    sure: u64,
+}
+
+/// The time belongs to the call and not to our sight of it. Only in memory.
+#[derive(Default)]
+pub struct Times {
+    known: Vec<Known>,
+    /// The browser or app that uses the microphone for the call now, and since when Windows says so.
+    mic: Option<(String, u64)>,
+}
+
+impl Times {
+    /// The call was there until now.
+    pub fn still(&mut self, call: &Call, time: u64) {
+        if let Some(k) = self.known.iter_mut().rev().find(|k| call.over == 0 && k.app == call.app && k.rooms.last() == call.room.as_ref()) {
+            k.last = time;
+            if call.used || !call.doubt {
+                k.sure = time;
+            }
+        }
+    }
+
+    /// Throws away what was gone for too long. `call`: the one that is there now.
+    pub fn forget(&mut self, call: Option<&Call>, time: u64) {
+        match call.filter(|c| c.over == 0) {
+            Some(call) => self.still(call, time),
+            None => self.mic = None,
+        }
+        self.keep(time);
+    }
+
+    /// When the next one has to be thrown away.
+    pub fn next(&self, time: u64) -> Option<u64> {
+        self.known.iter().map(|k| k.last + ROOM + 1).filter(|t| *t > time).min()
+    }
+
+    /// A call that the microphone of now was already used for stays longer: without it that start would count for the call of now.
+    fn keep(&mut self, time: u64) {
+        let mic = self.mic.as_ref();
+        self.known.retain(|k| time.saturating_sub(k.last) <= ROOM || mic.is_some_and(|(by, since)| (k.by == *by || k.by.is_empty()) && *since <= k.last));
+    }
+
+    /// Gives a call that runs its first time, and its room when its page cannot be seen now.
+    pub fn of(&mut self, call: &mut Call, time: u64) {
+        self.mic = call.used.then(|| (call.by.clone(), call.since));
+        self.keep(time);
+        let code = |room: &str| room.split('-').map(str::len).eq([3, 4, 3]) && room.bytes().all(|b| b == b'-' || b.is_ascii_lowercase());
+        // A page can show the code first and the name of the meeting later. Those two say nothing about each other.
+        let other = |k: &Known| call.room.as_ref().is_some_and(|b| !k.rooms.contains(b) && k.rooms.iter().any(|a| code(a) == code(b)));
+        let same = self.known.iter().rposition(|k| k.app == call.app && call.room.as_ref().is_some_and(|r| k.rooms.contains(r))).or_else(|| {
+            let near = |k: &Known| k.app == call.app && !other(k) && time.saturating_sub(k.sure) <= GONE;
+            (0..self.known.len()).filter(|i| near(&self.known[*i])).max_by_key(|i| self.known[*i].last)
+        });
+        // A browser can hold one microphone through two calls. What began before the last sight of another call belongs to that one.
+        let taken = self.known.iter().enumerate().any(|(i, k)| Some(i) != same && (k.by == call.by || k.by.is_empty()) && call.since <= k.last);
+        let since = if taken { time } else { call.since };
+        let mut k = same.map_or(Known { app: call.app.clone(), by: String::new(), rooms: vec![], since, last: time, sure: time }, |i| self.known.remove(i));
+        k.since = k.since.min(since);
+        k.last = time;
+        if call.used || !call.doubt {
+            k.sure = time;
+        }
+        k.by = call.by.clone();
+        if let Some(room) = call.room.take() {
+            k.rooms.retain(|r| *r != room);
+            k.rooms.push(room);
+        }
+        (call.since, call.room) = (k.since, k.rooms.last().cloned());
+        self.known.push(k);
+    }
+}
+
+impl Call {
+    /// What Windows says now of the call of this app. The same one goes on, also when it took another microphone. `Times` gave it its time.
+    pub fn follow(&mut self, new: Call) {
+        let other = self.doubt && !self.used && (new.used || !self.seen) || new.since > self.since || new.since < self.since && new.room != self.room;
+        *self = if new.app == self.app && self.over == 0 && !other {
+            Call { quiet: self.quiet, lost: self.lost, seen: self.seen, doubt: self.doubt, blind: self.blind, ..new }
+        } else {
+            new
+        };
+    }
+
+    /// The person was not muted, and the last look found it over. The title of a page that stays open does not bring it back.
+    pub fn left(&self, app: &str) -> bool {
+        self.app == app && self.quiet == Some(false) && !self.seen
+    }
+
+    /// What a look at its buttons found, None when the app did not answer. True when something is different.
+    pub fn looked(&mut self, seen: Option<Seen>) -> bool {
+        let old = (self.seen, self.quiet, self.lost, self.blind);
+        let seen = seen.unwrap_or(Seen { call: self.seen, muted: None });
+        (self.seen, self.quiet) = (seen.call, seen.muted.or(self.quiet));
+        self.lost = seen.muted.is_none() && self.quiet == Some(true);
+        self.blind &= seen.muted.is_none();
+        old != (self.seen, self.quiet, self.lost, self.blind)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -135,6 +266,8 @@ pub enum News {
     /// A Bluetooth device, and its battery when it is known.
     Joined(String, Option<u8>),
     TimeUp,
+    /// The name of an own button, what happened, and whether that is a problem.
+    Own(String, &'static str, bool),
     /// A turn of Claude ended.
     Finished(String),
     /// Claude waits for the person.
@@ -165,9 +298,32 @@ pub struct Now {
     pub waiting: bool,
     /// Percent of Claude's week that is used.
     pub week: Option<(u8, u64)>,
+    /// Who is working. None: there is nothing that could tell it, or nobody looked yet.
+    pub team: Option<Vec<crate::claude::Project>>,
+    /// The own buttons of the person.
+    pub own: Vec<crate::own::Tile>,
 }
 
 impl Now {
+    /// The app in which the person is muted, when the microphone itself is on. Only while its button is seen: red is a promise.
+    pub fn quiet(&self) -> Option<&str> {
+        self.muted_in().filter(|c| !c.lost).map(|c| c.app.as_str())
+    }
+
+    /// The app in which they were muted when its button was last seen, or may be because it was never seen.
+    pub fn lost(&self) -> Option<&Call> {
+        self.muted_in().filter(|c| c.lost).or(self.call.as_ref().filter(|c| c.blind && c.over == 0 && !self.muted))
+    }
+
+    fn muted_in(&self) -> Option<&Call> {
+        self.call.as_ref().filter(|c| c.quiet == Some(true) && c.over == 0 && !self.muted)
+    }
+
+    /// Nobody hears the person, no matter where they muted.
+    pub fn off(&self) -> bool {
+        self.muted || self.quiet().is_some()
+    }
+
     /// What shows, the most important thing first.
     pub fn running(&self) -> Vec<Thing> {
         let ended = |t: &Timer| t.paused.is_none() && self.time >= t.end + ENDED;
@@ -222,8 +378,9 @@ impl Now {
             Form::Tools => second(Thing::Timer, true, true).into_iter().chain([minute]).min(),
             Form::Large(thing) => second(thing, true, true),
             Form::Tiny(thing) => second(thing, false, false),
-            Form::Clock => Some(minute),
-            Form::News | Form::Away | Form::Line => None,
+            Form::Brief(crate::show::Bit::Runs(thing), _) => second(thing, false, true),
+            Form::Clock | Form::Chart => Some(minute),
+            Form::News | Form::Away | Form::Line | Form::Brief(..) => None,
         }
     }
 }
@@ -277,7 +434,9 @@ pub fn invent(core: &mut Core, what: &str) {
             n.waiting = true;
             core.news(News::Asks("Drift".into()))
         }
+        "buttons" => n.own = crate::own::invented(number.unwrap_or(6) as usize),
         "week" => n.week = Some((number.unwrap_or(85) as u8, u64::MAX)),
+        "team" => n.team = Some(crate::claude::made_up(time)),
         "heat" => n.heat = Some((number.unwrap_or(54) as u8, time)),
         "free" => core.invented = Some(Below::Free),
         "bar" => core.invented = Some(Below::Bar),
@@ -290,6 +449,188 @@ pub fn invent(core: &mut Core, what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_call_that_ended_without_mute_is_left() {
+        let left = |app: &str, quiet, seen| Call { app: app.into(), quiet, seen, ..Call::default() }.left("Google Meet");
+        assert!(left("Google Meet", Some(false), false));
+        assert!(!left("Google Meet", Some(false), true) && !left("Google Meet", Some(true), false) && !left("Google Meet", None, false) && !left("Slack", Some(false), false));
+    }
+
+    #[test]
+    fn what_was_seen_of_a_call_is_not_said_of_the_next_one() {
+        let old = Call { app: "Google Meet".into(), by: "chrome".into(), since: 5, seen: true, quiet: Some(true), ..Call::default() };
+        let after = |old: Call, used| {
+            let mut call = old.clone();
+            call.follow(Call { used, over: 0, quiet: None, seen: false, doubt: false, ..old });
+            call.quiet
+        };
+        assert_eq!(after(old.clone(), true), Some(true), "they unmute");
+        let gone = Call { doubt: true, ..old.clone() };
+        assert_eq!(after(gone.clone(), false), Some(true), "not sure yet");
+        assert_eq!(after(gone.clone(), true), None, "its page was closed or left, and now a microphone is used");
+        assert_eq!(after(Call { seen: false, ..gone.clone() }, false), None, "it ended, and another room is open");
+        assert_eq!(after(Call { used: true, over: 80, ..gone }, true), None, "another microphone");
+        let mut next = old.clone();
+        next.follow(Call { since: 90, used: true, quiet: None, ..old });
+        assert_eq!((next.since, next.quiet), (90, None), "another room");
+    }
+
+    /// What is seen of a call, second after second. An empty app: nothing is seen. Gives the time at which the call in sight began.
+    #[derive(Default)]
+    struct Day(Times, Option<Call>);
+
+    impl Day {
+        /// `mic`: when Windows says the browser began to use it.
+        fn see(&mut self, second: u64, app: &str, room: &str, mic: Option<u64>) -> u64 {
+            let time = second * 1000;
+            if let Some(old) = &self.1 {
+                self.0.still(old, time);
+            }
+            self.1 = (!app.is_empty()).then(|| {
+                let room = (!room.is_empty()).then(|| room.to_owned());
+                let by = if mic.is_some() { "chrome" } else { "" }.to_owned();
+                let mut call = Call { app: app.into(), by, room, used: mic.is_some(), since: mic.map_or(time, |s| s * 1000), ..Call::default() };
+                self.0.of(&mut call, time);
+                call
+            });
+            self.0.forget(self.1.as_ref(), time); // as `update` does after every look
+            self.1.as_ref().map_or(0, |c| c.since / 1000)
+        }
+    }
+
+    const A: &str = "abc-defg-hij";
+    const B: &str = "xyz-uvwx-rst";
+    const MEET: &str = "Google Meet";
+
+    #[test]
+    fn a_room_of_meet_keeps_its_time_however_often_it_is_lost() {
+        let mut d = Day::default();
+        assert_eq!(d.see(100, MEET, A, Some(95)), 95);
+        d.see(200, "", "", None);
+        assert_eq!(d.see(260, MEET, A, None), 95, "muted, a minute in another tab, and back");
+        for turn in 0..10 {
+            assert_eq!(d.see(300 + turn * 10, MEET, A, Some(300 + turn * 10)), 95, "unmuted");
+            assert_eq!(d.see(305 + turn * 10, MEET, A, None), 95, "muted");
+        }
+        assert_eq!(d.see(400, MEET, "", Some(399)), 95, "another microphone, and its page is not in front");
+        assert_eq!(d.1.as_ref().unwrap().room.as_deref(), Some(A), "the room is still known");
+        d.see(410, "", "", None);
+        assert_eq!(d.see(411, MEET, A, Some(411)), 95, "the same with a gap");
+        for second in [500, 510, 520] {
+            assert_eq!(d.see(second, MEET, A, Some(411)), 95, "the screen is shared, and not any more: Windows says the same of the microphone");
+        }
+        d.see(600, "", "", None);
+        assert_eq!(d.see(780, MEET, A, None), 95, "the same room after 3 minutes");
+        d.see(800, "", "", None);
+        assert_eq!(d.see(1401, MEET, A, None), 1401, "after more than 10 minutes it is a new call");
+    }
+
+    #[test]
+    fn another_room_has_its_own_time() {
+        let mut d = Day::default();
+        d.see(100, MEET, A, Some(95));
+        d.see(200, "", "", None);
+        assert_eq!(d.see(202, MEET, B, Some(201)), 201, "right after");
+        assert_eq!(d.see(210, MEET, A, Some(201)), 95, "back in the first one");
+        let mut d = Day::default();
+        d.see(100, MEET, A, Some(95));
+        assert_eq!(d.see(200, MEET, B, Some(95)), 200, "the browser never let go of the microphone");
+        assert_eq!(d.see(210, MEET, B, Some(95)), 200, "and that stays so");
+        assert_eq!(d.see(220, MEET, A, Some(95)), 95);
+        let mut d = Day::default();
+        d.see(100, MEET, A, Some(95));
+        assert_eq!(d.see(110, MEET, "Design review", Some(95)), 95, "first the code is in the title, then the name");
+        d.see(115, "", "", None);
+        assert_eq!(d.see(120, MEET, "Weekly", Some(119)), 119, "the next meeting with a name");
+    }
+
+    #[test]
+    fn a_call_is_known_by_every_code_and_name_it_had() {
+        let named = || {
+            let mut d = Day::default();
+            d.see(100, MEET, A, Some(95));
+            d.see(110, MEET, "Design review", Some(95));
+            d.see(1000, MEET, "Design review", Some(95));
+            d.see(1005, "", "", None);
+            d
+        };
+        let mut d = named();
+        assert_eq!(d.see(1012, MEET, B, Some(1010)), 1010, "the next room shows its code, the one before had a name too");
+        assert_eq!(d.see(1020, MEET, "Weekly", Some(1010)), 1010, "and then its name");
+        let mut d = named();
+        assert_eq!(d.see(1180, MEET, A, Some(1178)), 95, "the same meeting after 3 minutes, its code first");
+        assert_eq!(d.see(1190, MEET, "Design review", Some(1178)), 95);
+    }
+
+    #[test]
+    fn a_microphone_that_is_never_let_go_does_not_mix_two_rooms() {
+        let mut d = Day::default();
+        d.see(100, MEET, A, Some(95));
+        for second in (200..1500).step_by(2) {
+            assert_eq!(d.see(second, MEET, B, Some(95)), 200, "the second room, at {second}");
+        }
+        let mut d = Day::default();
+        d.see(100, MEET, A, Some(95));
+        d.see(1000, MEET, A, Some(95));
+        for second in (1002..1900).step_by(2) {
+            d.see(second, MEET, if second == 1002 { B } else { "" }, Some(95));
+        }
+        assert_eq!(d.see(1902, MEET, A, Some(95)), 95, "a look at another room, 15 minutes on other pages, and back");
+    }
+
+    #[test]
+    fn a_room_is_forgotten_after_10_minutes_also_when_no_call_comes() {
+        let mut d = Day::default();
+        d.see(100, MEET, A, Some(95));
+        d.see(101, "", "", None);
+        d.0.forget(None, 701_000);
+        assert_eq!((d.0.known.len(), d.0.next(701_000)), (1, Some(701_001)), "the island wakes up for it");
+        d.0.forget(None, 701_001);
+        assert_eq!((d.0.known.len(), d.0.next(701_001)), (0, None), "and then sleeps");
+        // The old room stays as long as the microphone does, and nobody wakes up again and again for it.
+        d.see(1000, MEET, A, Some(995));
+        d.see(1100, MEET, B, Some(995));
+        d.see(3000, MEET, B, Some(995));
+        assert_eq!((d.0.known.len(), d.0.next(3_000_000)), (2, Some(3_600_001)));
+        d.see(3001, MEET, B, None);
+        assert_eq!(d.0.known.len(), 1, "the browser let go of it");
+    }
+
+    #[test]
+    fn the_earliest_start_counts() {
+        let mut d = Day::default();
+        assert_eq!(d.see(100, MEET, A, None), 100, "found while muted");
+        assert_eq!(d.see(110, MEET, A, Some(60)), 60, "the camera runs since before");
+        assert_eq!(d.see(120, MEET, A, Some(115)), 60);
+    }
+
+    #[test]
+    fn an_app_without_a_room_goes_on_after_seconds_only() {
+        let mut d = Day::default();
+        d.see(100, "Slack", "", Some(95));
+        d.see(3000, "", "", None);
+        assert_eq!(d.see(3005, "Slack", "", Some(3004)), 95, "an hour of silence between two looks is no gap, and 5 s are another microphone");
+        d.see(3100, "", "", None);
+        assert_eq!(d.see(3130, "Slack", "", Some(3129)), 3129, "the next call");
+        assert_eq!(d.see(3131, "Zoom", "", Some(3130)), 3131, "another app in the same browser, while the first one was still there");
+    }
+
+    #[test]
+    fn a_page_out_of_sight_is_not_sure_to_be_the_same_call() {
+        let back = |second| {
+            let mut d = Day::default();
+            d.see(100, "Teams", "", Some(95));
+            d.see(200, "Teams", "", None);
+            d.1.as_mut().unwrap().doubt = true;
+            d.see(second, "Teams", "", Some(second))
+        };
+        assert_eq!((back(210), back(300)), (95, 300));
+        let mut d = Day::default();
+        d.see(100, MEET, A, None);
+        d.1.as_mut().unwrap().doubt = true;
+        assert_eq!(d.see(4000, MEET, A, Some(4000)), 100, "but its room says it");
+    }
 
     #[test]
     fn a_meeting_shows_from_10_minutes_before_until_5_minutes_after_its_start() {
@@ -330,6 +671,7 @@ mod tests {
         assert_eq!(now.tick(small), Some(700), "4.7 s are left and it says 0:05, at 4.0 it says 0:04");
         now.time = 11_000;
         assert_eq!((now.tick(small), now.tick(Form::Tiny(Thing::Timer))), (Some(1000), Some(10_000)), "a line needs only one step for each pixel");
+        assert_eq!(now.tick(Form::Brief(crate::show::Bit::Runs(Thing::Timer), None)), Some(1000), "over a title bar its seconds can be read");
         now.call = Some(Call { app: "Zoom".into(), since: 10_250, ..Call::default() });
         assert_eq!(now.tick(Form::Small(Thing::Call, Some(Thing::Timer))), Some(250));
         now.music = Some(Music { playing: true, at: 500, told: 11_000, length: 9000, rate: 1.0, ..Music::default() });

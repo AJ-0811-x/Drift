@@ -620,8 +620,16 @@ fn files_of_ones_own_are_copied_and_wrong_ones_refused() {
 fn folders_that_are_deleted_by_hand_come_back() {
     let t = Try::new("cleaned");
     t.put("a", None);
+    // Drift can be writing a picture into the folder at this moment.
+    let gone = |folder: &str| {
+        let end = Instant::now() + LONG;
+        while let Err(e) = fs::remove_dir_all(t.dir.join(folder)) {
+            assert!(Instant::now() < end, "{folder}: {e}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
     for folder in ["videos", "pictures", "stills"] {
-        fs::remove_dir_all(t.dir.join(folder)).unwrap();
+        gone(folder);
     }
     t.put("b", None);
     assert_eq!(t.shows(), two("b", "b"));
@@ -629,7 +637,7 @@ fn folders_that_are_deleted_by_hand_come_back() {
     t.put("a", None); // it is loaded again
     assert_eq!((t.shows(), t.files("videos").len()), (two("a", "a"), 2));
     // Nothing new comes: the picture of Ridgeline comes back all the same.
-    fs::remove_dir_all(t.dir.join("stills")).unwrap();
+    gone("stills");
     let end = Instant::now() + LONG;
     while fs::read_dir(t.dir.join("stills")).into_iter().flatten().next().is_none() {
         assert!(Instant::now() < end, "Ridgeline has no picture");

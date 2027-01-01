@@ -32,6 +32,14 @@ pub enum On {
     Beside,
 }
 
+/// What can stand in the readable piece over a title bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bit {
+    /// Claude waits for an answer.
+    Needs,
+    Runs(Thing),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Form {
     #[default]
@@ -42,6 +50,8 @@ pub enum Form {
     Clock,
     /// 8 px high at the edge of the screen.
     Tiny(Thing),
+    /// Over a title bar: one thing in words, and the sign of a second one.
+    Brief(Bit, Option<Bit>),
     /// A pill, and what comes second in a small round piece beside it.
     Small(Thing, Option<Thing>),
     /// Something short, like the volume. It has the size of a pill.
@@ -49,12 +59,18 @@ pub enum Form {
     Large(Thing),
     /// The quick tools, after a click.
     Tools,
+    /// Who is working, from a button of the tools.
+    Chart,
 }
 
 /// ms the mouse rests on it before it opens, so that it stays small when the mouse only passes.
 const RESTS: u64 = 120;
 /// ms on the line. Longer, because the mouse often crosses the top edge.
 const RESTS_LINE: u64 = 400;
+/// From there the pill is there and takes its own time, so that a card over a title bar opens after RESTS_LINE in all.
+const RESTS_BAR: u64 = RESTS_LINE - RESTS;
+/// Pixels.
+const STILL: i32 = 4;
 /// ms until it closes after the mouse left.
 const LEAVES: u64 = 350;
 
@@ -66,6 +82,20 @@ fn beside(running: &[Thing]) -> Option<Thing> {
 
 /// The longest a pill with a cross waits for the mouse.
 const HELD: u64 = 30_000;
+
+/// What the readable piece says first, and what gets only a sign. Only a call goes before a question.
+fn bits(running: &[Thing], waiting: bool) -> Option<(Bit, Option<Bit>)> {
+    let call = running.contains(&Thing::Call);
+    // In a call the microphone is in use anyway, and its sign beside a crossed one would only confuse.
+    let mut all: Vec<Bit> = running.iter().filter(|t| !(call && **t == Thing::Privacy)).map(|t| Bit::Runs(*t)).collect();
+    if waiting {
+        // Also when the person put something else above the call.
+        all.sort_by_key(|b| *b != Bit::Runs(Thing::Call));
+        all.insert(call as usize, Bit::Needs);
+    }
+    let heard = all.iter().skip(1).find(|b| **b == Bit::Runs(Thing::Privacy));
+    Some((*all.first()?, heard.or(all.get(1)).copied()))
+}
 
 #[derive(Default)]
 pub struct Show {
@@ -80,6 +110,8 @@ pub struct Show {
     /// What the mouse is on, and since when.
     on: On,
     since: u64,
+    /// Where it was when it stood still last.
+    at: [i32; 2],
     open: Option<Thing>,
     /// The mouse touched the tiny piece. So it is a pill until the mouse is gone.
     called: bool,
@@ -87,10 +119,18 @@ pub struct Show {
     spent: bool,
     clock: bool,
     tools: bool,
+    /// Instead of the tools.
+    chart: bool,
     /// The microphone was muted from here.
     pub muted: bool,
+    /// A window with its title bar is below, where the mouse often only passes on its way to a tab.
+    bar: bool,
     /// The person switched the island off.
     pub off: bool,
+    /// Over a title bar it says what runs, and is not only a line.
+    pub details: bool,
+    /// Claude waits for an answer.
+    pub waiting: bool,
 }
 
 impl Show {
@@ -117,12 +157,26 @@ impl Show {
         }
     }
 
+    /// Over a title bar the time counts from when the mouse stands still. A hand that rests moves it a little too.
+    pub fn moved(&mut self, now: u64, at: [i32; 2]) {
+        if (0..2).any(|i| (at[i] - self.at[i]).abs() > STILL) {
+            self.at = at;
+            if self.on != On::Nothing && (self.bar && self.form == Form::News || matches!(self.form, Form::Line | Form::Tiny(_) | Form::Brief(..))) {
+                self.since = now;
+            }
+        }
+    }
+
     /// Opens it at once. What shows the time, and what opens out of it, opens the tools.
     pub fn click(&mut self) {
         (self.since, self.spent) = (0, false);
+        match self.form {
+            Form::Tiny(thing) | Form::Brief(Bit::Runs(thing), _) => (self.called, self.open) = (true, Some(thing)),
+            _ => {}
+        }
         use Thing::{Music, Privacy};
         self.tools |= match self.form {
-            Form::Line | Form::Clock => true,
+            Form::Line | Form::Clock | Form::Brief(Bit::Needs, None) => true,
             Form::Small(Music | Privacy, _) => self.on == On::Main,
             Form::Large(Music | Privacy) => true,
             // Muted: these pills carry the sign, and the tools give the microphone back.
@@ -132,9 +186,18 @@ impl Show {
         };
     }
 
+    pub fn chart(&mut self) {
+        self.chart = self.tools;
+    }
+
     /// A button of the tools leads to what it started.
     pub fn open(&mut self, thing: Thing) {
         (self.tools, self.open) = (false, Some(thing));
+    }
+
+    /// A button of the tools opened something else, so they get out of its way and stay away until the mouse was gone.
+    pub fn leave(&mut self) {
+        (self.tools, self.open, self.clock, self.spent) = (false, None, false, true);
     }
 
     /// The gap above it belongs to it now, so that the way from the edge of the screen to the pill does not close it.
@@ -144,15 +207,16 @@ impl Show {
 
     pub fn step(&mut self, now: u64, running: &[Thing], below: Below) -> Form {
         let rested = now.saturating_sub(self.since);
+        self.bar = below == Below::Bar;
         match (self.on, self.form) {
             (On::Nothing, _) if rested >= LEAVES => (self.open, self.called, self.spent, self.clock, self.tools) = (None, false, false, false, false),
             (On::Nothing, _) => {}
-            (_, Form::Line) if rested >= RESTS_LINE && !self.spent => self.clock = true,
-            (_, Form::Tiny(_)) if rested >= RESTS => (self.called, self.since) = (true, now),
+            (_, Form::Line | Form::Brief(Bit::Needs, None)) => self.clock |= rested >= RESTS_LINE && !self.spent,
+            (_, Form::Tiny(_) | Form::Brief(..)) if rested >= RESTS_BAR => (self.called, self.since) = (true, now),
             (on, Form::Small(main, second)) if rested >= RESTS && !self.spent => {
                 self.open = second.filter(|_| on == On::Beside).or(Some(main));
             }
-            (_, Form::News) if rested >= RESTS && self.about.is_some() => (self.open, self.news) = (self.about, 0),
+            (_, Form::News) if rested >= self.rests() && self.about.is_some() => (self.open, self.news) = (self.about, 0),
             _ => {}
         }
         if self.open.is_some_and(|t| !running.contains(&t)) {
@@ -162,16 +226,20 @@ impl Show {
             (self.open, self.called, self.tools) = (None, false, false);
         }
         self.tools &= !self.off;
+        self.chart &= self.tools;
         self.clock &= below != Below::Full && running.is_empty();
         if self.holds && self.form == Form::News && self.on != On::Nothing && self.news > 0 {
             self.news = self.news.max((now + LEAVES).min(self.held_to));
         }
+        let brief = if below == Below::Bar && self.details && !self.called { bits(running, self.waiting) } else { None };
         self.form = match running {
             _ if below == Below::Full || self.off => Form::Away,
+            _ if self.chart => Form::Chart,
             _ if self.tools => Form::Tools,
             _ if self.open.is_some() => self.open.map(Form::Large).unwrap_or_default(),
             _ if now < self.news => Form::News,
             [] if self.clock => Form::Clock,
+            _ if brief.is_some() => brief.map(|(first, second)| Form::Brief(first, second)).unwrap_or_default(),
             [] => Form::Line,
             [first, ..] if below == Below::Bar && !self.called => Form::Tiny(*first),
             [first, ..] => Form::Small(*first, beside(running)),
@@ -179,14 +247,19 @@ impl Show {
         self.form
     }
 
+    /// How long the mouse rests on news until they open.
+    fn rests(&self) -> u64 {
+        if self.bar { RESTS_LINE } else { RESTS }
+    }
+
     /// When step() has something to do again, also if nothing happens until then.
     pub fn next(&self, now: u64) -> Option<u64> {
         let mouse = match (self.on, self.form) {
             (On::Nothing, _) => (self.open.is_some() || self.called || self.spent || self.clock || self.tools).then_some(self.since + LEAVES),
-            (_, Form::Line) => (!self.spent).then_some(self.since + RESTS_LINE),
-            (_, Form::Tiny(_)) => Some(self.since + RESTS),
+            (_, Form::Line | Form::Brief(Bit::Needs, None)) => (!self.spent).then_some(self.since + RESTS_LINE),
+            (_, Form::Tiny(_) | Form::Brief(..)) => Some(self.since + RESTS_BAR),
             (_, Form::Small(..)) => (!self.spent).then_some(self.since + RESTS),
-            (_, Form::News) => self.about.map(|_| self.since + RESTS),
+            (_, Form::News) => self.about.map(|_| self.since + self.rests()),
             _ => None,
         };
         mouse.into_iter().chain((now < self.news).then_some(self.news)).min()
@@ -268,12 +341,72 @@ mod tests {
         let (mut s, all) = (Show::default(), [Copying, Music]);
         assert_eq!(s.step(0, &all, Bar), Form::Tiny(Copying));
         s.mouse(1000, On::Main);
-        assert_eq!(s.step(1119, &all, Bar), Form::Tiny(Copying));
-        assert_eq!((s.step(1120, &all, Bar), s.catches()), (Form::Small(Copying, Some(Music)), true), "first the pill, so both can be reached");
-        s.mouse(1200, On::Beside);
-        assert_eq!(s.step(1320, &all, Bar), Form::Large(Music));
+        assert_eq!(s.step(1279, &all, Bar), Form::Tiny(Copying));
+        assert_eq!((s.step(1280, &all, Bar), s.catches()), (Form::Small(Copying, Some(Music)), true), "first the pill, so both can be reached");
+        s.mouse(1360, On::Beside);
+        assert_eq!(s.step(1600, &all, Bar), Form::Large(Music));
         s.mouse(2000, On::Nothing);
         assert_eq!((s.step(2350, &all, Bar), s.catches()), (Form::Tiny(Copying), false));
+    }
+
+    #[test]
+    fn over_a_title_bar_it_says_what_runs_and_the_mouse_opens_it_as_before() {
+        let show = |waiting| Show { details: true, waiting, ..Show::default() };
+        let form = |running: &[Thing], waiting| show(waiting).step(0, running, Bar);
+        for thing in [Call, Meeting, Timer, Copying, Music, Privacy] {
+            assert_eq!(form(&[thing], false), Form::Brief(Bit::Runs(thing), None));
+            assert_eq!(show(true).step(0, &[thing], Full), Form::Away, "never over a full screen");
+            assert!(matches!(show(true).step(0, &[thing], Free), Form::Small(..)), "and a pill where nothing is below");
+        }
+        assert_eq!((form(&[], false), form(&[], true)), (Form::Line, Form::Brief(Bit::Needs, None)));
+        assert_eq!(form(&[Timer, Copying], false), Form::Brief(Bit::Runs(Timer), Some(Bit::Runs(Copying))));
+        assert_eq!(form(&[Timer, Copying, Privacy], false), Form::Brief(Bit::Runs(Timer), Some(Bit::Runs(Privacy))), "who listens is never hidden");
+        assert_eq!(form(&[Timer, Privacy], true), Form::Brief(Bit::Needs, Some(Bit::Runs(Privacy))));
+        assert_eq!(form(&[Call, Music, Privacy], false), Form::Brief(Bit::Runs(Call), Some(Bit::Runs(Music))), "a call says already that the microphone is in use");
+        assert_eq!((form(&[Call, Music], true), form(&[Music], true)), (Form::Brief(Bit::Runs(Call), Some(Bit::Needs)), Form::Brief(Bit::Needs, Some(Bit::Runs(Music)))));
+
+        assert_eq!(form(&[Timer, Call], true), Form::Brief(Bit::Runs(Call), Some(Bit::Needs)), "also in an order of one's own");
+
+        let (mut s, all) = (show(false), [Timer, Music]);
+        let rest = s.step(0, &all, Bar);
+        s.mouse(1000, On::Main);
+        assert_eq!((s.step(1279, &all, Bar), s.next(1279)), (rest, Some(1280)), "the mouse only passes on its way to a tab");
+        assert_eq!((s.step(1280, &all, Bar), s.step(1399, &all, Bar), s.step(1400, &all, Bar)), (Form::Small(Timer, Some(Music)), Form::Small(Timer, Some(Music)), Form::Large(Timer)));
+        s.mouse(2000, On::Nothing);
+        assert_eq!((s.step(2350, &all, Bar), s.catches()), (rest, false));
+        s.mouse(3000, On::Main);
+        s.step(3000, &all, Bar);
+        s.click();
+        assert_eq!((s.step(3001, &all, Bar), s.step(9000, &all, Bar)), (Form::Large(Timer), Form::Large(Timer)), "a click does not wait");
+        s.mouse(9100, On::Nothing);
+        assert_eq!(s.step(9450, &all, Bar), rest);
+        // A slow way over it is no rest, and a hand that shakes a little is one.
+        s.mouse(9500, On::Main);
+        for i in 0..20 {
+            s.moved(9500 + 100 * i, [10 * i as i32, 0]);
+            assert_eq!(s.step(9500 + 100 * i, &all, Bar), rest);
+        }
+        s.moved(11_500, [192, 1]);
+        assert_eq!((s.step(11_679, &all, Bar), s.step(11_680, &all, Bar), s.step(11_800, &all, Bar)), (rest, Form::Small(Timer, Some(Music)), Form::Large(Timer)));
+        s.mouse(11_900, On::Nothing);
+        assert_eq!(s.step(12_250, &all, Bar), rest);
+        // The end of a timer lies on the tabs too.
+        s.news(13_000, 5000, Some(Timer));
+        s.step(13_000, &all, Bar);
+        s.mouse(13_100, On::Main);
+        assert_eq!((s.step(13_499, &all, Bar), s.next(13_499), s.step(13_500, &all, Bar)), (Form::News, Some(13_500), Form::Large(Timer)));
+        // Only a question: it opens what the line opens.
+        let mut s = show(true);
+        s.step(0, &[], Bar);
+        s.mouse(1000, On::Main);
+        assert_eq!((s.step(1399, &[], Bar), s.next(1399), s.step(1400, &[], Bar)), (Form::Brief(Bit::Needs, None), Some(1400), Form::Clock));
+        s.click();
+        assert_eq!(s.step(1401, &[], Bar), Form::Tools);
+        let mut s = show(true);
+        s.step(0, &[], Bar);
+        s.mouse(1000, On::Main);
+        s.click();
+        assert_eq!(s.step(1001, &[], Bar), Form::Tools, "a click does not wait");
     }
 
     #[test]
@@ -378,6 +511,25 @@ mod tests {
         s.step(1001, &[], Free);
         s.open(Timer);
         assert_eq!(s.step(1002, &[Timer], Free), Form::Large(Timer));
+    }
+
+    #[test]
+    fn the_chart_opens_from_the_tools_and_closes_with_them() {
+        let mut s = Show::default();
+        s.chart();
+        assert_eq!(s.step(0, &[], Free), Form::Line, "only from the tools");
+        s.mouse(1000, On::Main);
+        s.click();
+        s.step(1001, &[], Free);
+        s.chart();
+        assert_eq!(s.step(1002, &[Timer], Free), Form::Chart);
+        s.news(1003, 2000, None);
+        assert_eq!(s.step(1004, &[], Free), Form::Chart, "news do not take it away");
+        s.mouse(2000, On::Nothing);
+        assert_eq!((s.step(2100, &[], Free), s.step(2400, &[], Free)), (Form::Chart, Form::Line));
+        s.mouse(3000, On::Main);
+        s.click();
+        assert_eq!(s.step(3001, &[], Free), Form::Tools, "the next time the tools again");
     }
 
     #[test]

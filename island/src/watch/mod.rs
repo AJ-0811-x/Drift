@@ -5,14 +5,16 @@ mod bluetooth;
 mod calendar;
 mod copying;
 mod music;
+mod muted;
 mod sound;
 mod uses;
 
 use crate::{window::Tell, Settings};
 pub use battery::Battery;
 pub use calendar::{add_calendar, calendars, remove_calendar};
+pub use muted::{choose_call_tab, in_sight, Muted, Search, Seen};
 pub use sound::{deaf, tidy, Ears, Microphone};
-pub use uses::{meet, windows};
+pub use uses::{in_browser, meet, windows, Tab};
 
 /// Everything that listens now. What is dropped stops listening.
 #[derive(Default)]

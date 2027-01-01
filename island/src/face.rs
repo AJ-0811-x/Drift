@@ -1,8 +1,11 @@
 //! How everything looks: each thing as a small pill, as a large one, and tiny. All sizes are for a screen at 100 %.
+mod chart;
+
 use crate::{
     draw::*,
-    now::{Now, Timer},
-    show::{Form, Thing},
+    now::{Call, Now, Timer},
+    own::Tile,
+    show::{Bit, Form, Thing},
 };
 use windows::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -13,16 +16,28 @@ use windows::Win32::{
 /// The height of a pill, and of the tiny piece.
 pub const SMALL: f32 = 36.0;
 pub const TINY: f32 = 8.0;
+/// The readable piece over a title bar, as low as it can be read.
+pub const BRIEF: f32 = 22.0;
+/// A longer title stays away from it, because it lies on the tabs of a browser.
+const TITLE: f32 = 130.0;
 /// The coloured line in the tiny piece, 44 px wide.
 const LINE: [f32; 4] = [8.0, 2.0, 28.0, 3.0];
-const HALF: [f32; 4] = [8.0, 2.0, 13.0, 3.0];
-/// The width and the corners of a large one.
-const WIDE: f32 = 360.0;
+/// An opened card: one row, and never wider than this. It lies on the tabs of a browser.
+pub const ROW: f32 = 44.0;
+pub const WIDE: f32 = 260.0;
+/// A small picture and a progress bar need a second row.
+pub const TWO: f32 = 80.0;
+/// A round button in a card.
+const KEY: f32 = 32.0;
+/// A window with an arrow: brings the window to the front.
+const OPEN: &str = "\u{e8a7}";
 pub const ROUND: f32 = 34.0;
 
 const BLACK: u32 = 0xff00_0000;
 /// The ground of a button, and of a line that is not full.
 const PLATE: u32 = 0x29ff_ffff;
+/// How much higher the quick tools are with own buttons.
+const OWN: f32 = 72.0;
 /// How many bars say that music plays, and how wide one of them is. The gaps are as wide.
 pub const BARS: usize = 5;
 const BAR: f32 = 2.0;
@@ -35,6 +50,8 @@ pub enum Act {
     Next,
     Mute,
     App,
+    /// The microphone of a call that is muted in its app: to the place where that is changed.
+    There,
     Join,
     Pause,
     More,
@@ -47,6 +64,10 @@ pub enum Act {
     /// To the window that plays.
     Go,
     Tools,
+    /// Who is working.
+    Chart,
+    /// One of the own buttons of the person.
+    Own(u8),
 }
 
 /// The button under the mouse, and whether it is held.
@@ -133,11 +154,13 @@ fn about(thing: Thing, now: &Now) -> String {
 pub struct Artist {
     pen: Pen,
     scale: f32,
+    /// The size of the screen at 100 %, which only the chart can fill.
+    pub screen: [f32; 2],
 }
 
 impl Artist {
     pub fn new(scale: f32) -> windows::core::Result<Artist> {
-        Ok(Artist { pen: Pen::new()?, scale })
+        Ok(Artist { pen: Pen::new()?, scale, screen: [1280.0, 720.0] })
     }
 
     /// For another screen.
@@ -171,8 +194,9 @@ impl Artist {
             Form::Line => {
                 let mut f = self.blank(44.0, TINY);
                 // A microphone that is off counts more than a question that waits.
-                let (colour, says) = match (now.muted, now.waiting) {
-                    (true, _) => (RED, "Island, microphone off"),
+                let (colour, says) = match (mic(now), now.waiting) {
+                    (Some(RED), _) => (RED, "Island, microphone off"),
+                    (Some(_), _) => (DIM, "Island"),
                     (_, true) => (ORANGE, "Island, Claude needs you"),
                     _ => (BLUE, "Island"),
                 };
@@ -182,8 +206,10 @@ impl Artist {
                 (f, says.into())
             }
             Form::Tools => (self.tools(now, press), "tools".into()),
+            Form::Chart => (now.team.as_ref().map_or_else(|| self.tools(now, press), |t| self.chart(t, now.time, if now.own.is_empty() { 0.0 } else { OWN })), "chart".into()),
             Form::Clock => (self.clock_face(now), "clock".into()),
             Form::Tiny(thing) => (self.tiny(thing, now), about(thing, now)),
+            Form::Brief(first, second) => (self.brief(first, second, now), if let Bit::Runs(thing) = first { about(thing, now) } else { "needs".into() }),
             Form::Small(thing, _) => (self.small(thing, now), about(thing, now)),
             Form::News => (self.news(now, press)?, now.news.as_ref().map(|n| format!("{:?}", std::mem::discriminant(n))).unwrap_or_default()),
             Form::Large(thing) => (self.large(thing, now, press)?, about(thing, now)),
@@ -195,13 +221,13 @@ impl Artist {
     /// The small round piece with what comes second.
     pub fn beside(&self, thing: Thing, now: &Now) -> Face {
         let mut f = self.blank(SMALL, SMALL);
-        f.badge = Some((self.badge(thing, now, 24.0), [self.px(6.0); 2]));
+        f.badge = Some(self.seat(self.sign_of(thing, now)));
         f.says = self.says(thing, now);
         f.what = about(thing, now);
         f
     }
 
-    /// The round sign of a thing: 24 in a pill, more in a large one.
+    /// The round sign of a thing: 24 in a pill, 28 in a card.
     fn badge(&self, thing: Thing, now: &Now, size: f32) -> Picture {
         let s = self.px(size);
         let (mut p, all) = (Picture::new(s, s), [0.0, 0.0, s as f32, s as f32]);
@@ -225,8 +251,8 @@ impl Artist {
             }
             Thing::Timer => {
                 let part = now.timer.as_ref().map_or(1.0, |t| t.part(now.time));
-                p.ring(all, wide, 1.0, 0x4dff_9f0a);
-                p.ring(all, wide, part, ORANGE);
+                p.ring(all, wide, 1.0, PLATE);
+                p.ring(all, wide, part, WHITE);
             }
             Thing::Copying => {
                 p.ring(all, wide, 1.0, PLATE);
@@ -234,15 +260,15 @@ impl Artist {
             }
             Thing::Meeting => {
                 // A page of a calendar with the day on it.
-                p.round_box(all, s as f32 * 0.26, WHITE);
+                p.round_box(all, s as f32 * 0.36, WHITE);
                 let top = s as f32 * 0.3;
-                p.fill([0.0, 0.0, s as f32, top], RED, |x, y| distance(x, y, all, s as f32 * 0.26).max(y - top));
+                p.fill([0.0, 0.0, s as f32, top], RED, |x, y| distance(x, y, all, s as f32 * 0.36).max(y - top));
                 let day = now.meeting().map_or(0, |m| local(m.start).wDay);
                 let day = self.pen.words(&day.to_string(), size * 0.54 * self.scale, 600, s * 2);
                 day.draw(&mut p, (s - day.w) / 2, (s as f32 * 0.65).round() as i32, 0xff1c_1c1e);
             }
             Thing::Music => {
-                let corners = s as f32 * 0.26;
+                let corners = s as f32 * 0.36;
                 if let Some(art) = now.music.as_ref().and_then(|m| m.picture.as_ref()) {
                     return art.sized(s, s).rounded(corners);
                 }
@@ -259,9 +285,12 @@ impl Artist {
         let time = now.time;
         let says = match thing {
             Thing::Call => now.call.as_ref().map(|c| {
-                format!("Call in {}, {}{}", c.app, clock(time.saturating_sub(c.since) / 1000), if c.muted { ". Microphone off for all apps" } else { "" })
+                format!("Call in {}, {}{}", c.app, clock(time.saturating_sub(c.since) / 1000), if c.muted { ". Microphone off for all apps".into() } else { muted_in(now).map_or(String::new(), |words| format!(". {words}")) })
             }),
-            Thing::Meeting => now.meeting().map(|m| format!("{}, {}", m.title, until(m.start, time))),
+            Thing::Meeting => now.meeting().map(|m| {
+                let end = if m.end > m.start { format!(" to {}", time_of_day(m.end)) } else { String::new() };
+                format!("{}, {}{end}, {}", m.title, time_of_day(m.start), until(m.start, time))
+            }),
             Thing::Timer => now.timer.as_ref().map(|t| match (t.left(time), t.paused) {
                 (0, _) => "Time is up".into(),
                 (_, None) => format!("Timer, {} left", left(t, time)),
@@ -296,37 +325,122 @@ impl Artist {
         };
         let colour = match thing {
             Thing::Call => GREEN,
-            Thing::Meeting => WHITE,
-            Thing::Timer => ORANGE,
+            // Not orange: that is a question that waits.
+            Thing::Meeting | Thing::Timer => WHITE,
             // Not blue as in its pill: that is the line at rest.
             Thing::Copying => PURPLE,
             Thing::Music => now.music.as_ref().map_or(WHITE, |m| m.colour()),
             Thing::Privacy => if now.uses.camera.is_some() { GREEN } else { ORANGE },
         };
-        // A microphone that is off and a question that waits stay in sight, as on the line.
-        let sign = if now.muted { Some(RED) } else { now.waiting.then_some(ORANGE) };
-        // In a call both are seen: one half says the call, the other half the sign.
-        let half = sign.filter(|_| thing == Thing::Call);
-        let colour = if half.is_some() { colour } else { sign.unwrap_or(colour) };
-        let mut line = self.area(match half {
-            Some(_) => HALF,
-            None if thing == Thing::Privacy => [20.0, 1.5, 4.0, 4.0],
-            None => LINE,
-        });
+        // Muted is the whole line, no matter where. A question that waits stays in sight too, but a call stays green.
+        let colour = match (mic(now), now.waiting) {
+            (Some(RED), _) => RED,
+            (Some(_), _) => DIM,
+            (_, true) if thing != Thing::Call => ORANGE,
+            _ => colour,
+        };
+        let mut line = self.area(if thing == Thing::Privacy { [20.0, 1.5, 4.0, 4.0] } else { LINE });
         if part < 1.0 {
             f.picture.round_box(line, line[3] / 2.0, PLATE);
             line[2] = (line[2] * part).max(line[3]);
         }
         f.picture.round_box(line, line[3] / 2.0, colour);
-        if let Some(sign) = half {
-            line[0] = self.px(HALF[0] + LINE[2] - HALF[2]) as f32;
-            f.picture.round_box(line, line[3] / 2.0, sign);
-        }
         f.says = self.says(thing, now);
-        if now.muted {
-            f.says += ", microphone off";
+        if mic(now).is_some() {
+            f.says += &if thing == Thing::Call { String::new() } else { off_says(now) };
         } else if now.waiting {
             f.says += ", Claude needs you";
+        }
+        f
+    }
+
+    /// The sign of a thing in the readable piece, and its colour.
+    fn bit(&self, bit: Bit, now: &Now) -> (&'static str, u32) {
+        match bit {
+            Bit::Needs => ("\u{e897}", ORANGE),
+            Bit::Runs(Thing::Call) if mic(now).is_some() => ("\u{f781}", mic(now).unwrap_or(RED)),
+            Bit::Runs(Thing::Call) => ("\u{e717}", GREEN),
+            Bit::Runs(Thing::Meeting) => ("\u{e787}", WHITE),
+            Bit::Runs(Thing::Timer) => ("\u{e916}", WHITE),
+            Bit::Runs(Thing::Copying) => ("\u{e8c8}", PURPLE),
+            Bit::Runs(Thing::Music) => ("\u{ec4f}", WHITE),
+            Bit::Runs(Thing::Privacy) if now.uses.camera.is_some() => ("\u{ea0c}", WHITE),
+            Bit::Runs(Thing::Privacy) if mic(now).is_some() => ("\u{f781}", mic(now).unwrap_or(RED)),
+            Bit::Runs(Thing::Privacy) => ("\u{ec71}", WHITE),
+        }
+    }
+
+    /// Over a title bar: a sign and the one thing that matters, and only the sign of what comes second.
+    fn brief(&self, first: Bit, second: Option<Bit>, now: &Now) -> Face {
+        let (time, middle) = (now.time, self.px(BRIEF / 2.0));
+        // The words, their colour, and the longest that they become while only numbers run.
+        let (text, colour, longest) = match first {
+            Bit::Needs => ("needs you".into(), ORANGE, String::new()),
+            Bit::Runs(Thing::Call) => {
+                let text = clock(now.call.as_ref().map_or(0, |c| time.saturating_sub(c.since)) / 1000);
+                match now.lost() {
+                    Some(_) => (format!("{text} ?"), GREY, "00:00 ?".into()),
+                    None => (text, if now.off() { RED } else { GREEN }, "00:00".into()),
+                }
+            }
+            Bit::Runs(Thing::Meeting) => (now.meeting().map_or(String::new(), |m| until(m.start, time)), WHITE, String::new()),
+            Bit::Runs(Thing::Timer) => match &now.timer {
+                Some(t) if t.left(time) > 0 => (left(t, time), if t.paused.is_some() { GREY } else { WHITE }, clock(t.whole.div_ceil(1000))),
+                _ => ("Time is up".into(), WHITE, String::new()),
+            },
+            Bit::Runs(Thing::Copying) => (format!("{}%", now.copying.as_ref().map_or(0, |c| c.percent)), WHITE, "100%".into()),
+            Bit::Runs(Thing::Music) => (now.music.as_ref().map_or(String::new(), |m| m.title.trim().into()), WHITE, String::new()),
+            Bit::Runs(Thing::Privacy) => (String::new(), WHITE, String::new()),
+        };
+        let words = |text: &str| self.words(text, 12.0, 600, 2.0 * TITLE);
+        let text = (!text.is_empty()).then(|| words(&text)).filter(|w| first != Bit::Runs(Thing::Music) || w.w <= self.px(TITLE));
+        // All digits are as wide as a 0, so the piece stands still while they run.
+        let steady = words(&longest.replace(|c: char| c.is_ascii_digit(), "0")).w;
+
+        let (edge, size) = (self.px(9.0), self.px(13.0));
+        let sign = |bit| {
+            let (sign, colour) = self.bit(bit, now);
+            // Filled, a stopwatch is only a disc and a calendar only a box at this size.
+            let open = matches!(bit, Bit::Runs(Thing::Timer | Thing::Meeting));
+            let (mut p, sign) = (Picture::new(size, size), if open { self.pen.sign(sign, size as f32) } else { self.sign(sign, 13.0) });
+            sign.draw(&mut p, (size - sign.w) / 2, size / 2, colour);
+            p
+        };
+        let mut f = Face::default();
+        let mut x = edge;
+        if first == Bit::Runs(Thing::Music) && now.music.is_some() {
+            let wide = self.px(BAR).max(2) * (2 * BARS as i32 - 1);
+            x += wide;
+            f.bars = self.bars(now, 0.0, BRIEF / 2.0, 10.0).map(|b| Bars { area: [edge, b.area[1], b.area[2], b.area[3]], ..b });
+        } else {
+            f.badge = Some((sign(first), [x, middle - size / 2]));
+            x += size;
+        }
+        let at = x + self.px(5.0);
+        if let Some(text) = &text {
+            x = at + text.w.max(steady);
+        }
+        let off = mic(now).filter(|_| [Some(first), second].into_iter().flatten().all(|b| self.bit(b, now).0 != "\u{f781}"));
+        let signs = [second.map(sign), off.map(|colour| {
+            let (mut p, sign) = (Picture::new(size, size), self.sign("\u{f781}", 13.0));
+            sign.draw(&mut p, (size - sign.w) / 2, size / 2, colour);
+            p
+        })];
+        let signs: Vec<Picture> = signs.into_iter().flatten().collect();
+        let gap = self.px(8.0);
+        f.picture = Picture::new(x + signs.len() as i32 * (gap + size) + edge, self.px(BRIEF));
+        if let Some(text) = text {
+            text.draw(&mut f.picture, at + (x - at - text.w) / 2, middle, colour);
+        }
+        for p in signs {
+            f.picture.lay(&p, x + gap, middle - size / 2, 1.0);
+            x += gap + size;
+        }
+
+        let say = |bit| if let Bit::Runs(thing) = bit { self.says(thing, now) } else { "Claude needs you".into() };
+        f.says = [Some(first), second].into_iter().flatten().map(say).collect::<Vec<_>>().join(", ");
+        if first != Bit::Runs(Thing::Call) {
+            f.says += &off_says(now);
         }
         f
     }
@@ -381,20 +495,30 @@ impl Artist {
         for (word, x, colour) in words {
             word.draw(&mut f.picture, x, self.px(SMALL / 2.0), colour);
         }
-        f.badge = badge.map(|b| (b, [self.px(6.0); 2]));
+        f.badge = badge.map(|b| self.seat(b));
         f
     }
 
+    /// The sign in the round end of a pill. A square one is a little smaller, so its corners stay clear of the edge.
+    fn sign_of(&self, thing: Thing, now: &Now) -> Picture {
+        self.badge(thing, now, if matches!(thing, Thing::Meeting | Thing::Music) { 22.0 } else { 24.0 })
+    }
+
+    fn seat(&self, badge: Picture) -> (Picture, [i32; 2]) {
+        let at = (self.px(SMALL) - badge.h) / 2;
+        (badge, [at; 2])
+    }
+
     fn small(&self, thing: Thing, now: &Now) -> Face {
-        let badge = Some(self.badge(thing, now, 24.0));
+        let badge = Some(self.sign_of(thing, now));
         let time = now.time;
         let mut f = match thing {
             Thing::Call => {
                 let call = now.call.as_ref();
                 let time = clock(call.map_or(0, |c| time.saturating_sub(c.since)) / 1000);
-                let mut f = self.line(badge, &[(&time, GREEN, 90.0)]);
-                if call.is_some_and(|c| c.muted) {
-                    self.mic_off(&mut f);
+                let mut f = self.line(badge, &[(&time, if now.lost().is_some() { GREY } else { GREEN }, 90.0)]);
+                if mic(now).is_some() {
+                    self.mic_off(&mut f, now);
                 }
                 f
             }
@@ -404,13 +528,13 @@ impl Artist {
             }
             Thing::Timer => {
                 let text = now.timer.as_ref().map_or(String::new(), |t| if t.left(time) == 0 { "Time is up".into() } else { left(t, time) });
-                self.line(badge, &[(&text, ORANGE, 90.0)])
+                self.line(badge, &[(&text, WHITE, 90.0)])
             }
             Thing::Copying => self.line(badge, &[(&format!("{}%", now.copying.as_ref().map_or(0, |c| c.percent)), WHITE, 60.0)]),
             Thing::Music => {
                 let mut f = self.line(badge, &[(&time_of_day(time), WHITE, 90.0)]);
-                if now.muted {
-                    self.mic_off(&mut f);
+                if mic(now).is_some() {
+                    self.mic_off(&mut f, now);
                 }
                 let wide = f.picture.w as f32 / self.scale + 34.0;
                 f.picture = f.picture.wider(self.px(wide));
@@ -419,37 +543,44 @@ impl Artist {
             }
             Thing::Privacy => {
                 let mut f = self.line(badge, &[(&time_of_day(time), WHITE, 90.0)]);
-                if now.muted {
-                    self.mic_off(&mut f);
+                if mic(now).is_some() {
+                    self.mic_off(&mut f, now);
                 }
                 f
             }
         };
         // A muted microphone stays in sight on every pill.
-        if now.muted && !matches!(thing, Thing::Call | Thing::Music | Thing::Privacy) {
-            self.mic_off(&mut f);
+        if mic(now).is_some() && !matches!(thing, Thing::Call | Thing::Music | Thing::Privacy) {
+            self.mic_off(&mut f, now);
         }
         f.says = self.says(thing, now);
         if matches!(thing, Thing::Music | Thing::Privacy) {
             f.says += &format!(", {}", time_of_day(time));
         }
-        if now.muted && thing != Thing::Call {
-            f.says += ", microphone off";
+        if thing != Thing::Call {
+            f.says += &off_says(now);
         }
         f
     }
 
     /// The crossed microphone at the right end of a pill.
-    fn mic_off(&self, f: &mut Face) {
+    fn mic_off(&self, f: &mut Face, now: &Now) {
         let (sign, x) = (self.pen.sign("\u{f781}", self.px(16.0) as f32), f.picture.w - self.px(6.0));
         f.picture = f.picture.wider(x + sign.w + self.px(10.0));
-        sign.draw(&mut f.picture, x, self.px(SMALL / 2.0), ORANGE);
+        sign.draw(&mut f.picture, x, self.px(SMALL / 2.0), mic(now).unwrap_or(RED));
+        if now.lost().is_some() {
+            let (words, x) = (self.words("?", 13.0, 600, 20.0), f.picture.w - self.px(7.0));
+            f.picture = f.picture.wider(x + words.w + self.px(10.0));
+            words.draw(&mut f.picture, x, self.px(SMALL / 2.0), GREY);
+        }
     }
 
-    /// The time and one number, four tools, and Claude's week.
+    /// The time and one number, four tools, the own buttons, and last who is working beside Claude's week.
     fn tools(&self, now: &Now, press: Press) -> Face {
         let week = now.week.filter(|w| now.time < w.1.saturating_mul(1000)).map(|w| w.0);
-        let mut f = self.blank(376.0, if week.is_some() { 164.0 } else { 134.0 });
+        let more = if now.own.is_empty() { 0.0 } else { OWN };
+        // The same height with the week alone, so nothing grows when the first look at the projects is done.
+        let mut f = self.blank(376.0, more + if now.team.is_some() || week.is_some() { 176.0 } else { 134.0 });
         let time = time_of_day(now.time);
         let heat = now.heat.filter(|h| now.time.saturating_sub(h.1) < 30_000 && !(now.battery_first && now.battery.is_some()));
         let second = heat.map(|h| format!("{}\u{b0} processor", h.0)).or(now.battery.map(|p| format!("{p} % battery"))).unwrap_or_default();
@@ -477,18 +608,23 @@ impl Artist {
             f.buttons.pop();
         }
         let call = now.call.as_ref().filter(|c| c.window != 0);
-        let join = call.map(|c| format!("Open {}", c.app)).or(now.coming().map(|m| format!("Join {}", time_of_day(m.start))));
+        let hidden = now.call.as_ref().filter(|c| c.window == 0 && c.over == 0).map(|c| format!("Call in {}", c.app));
+        let join = call.map(|c| format!("Open {}", c.app)).or(now.coming().filter(|_| hidden.is_none()).map(|m| format!("Join {}", time_of_day(m.start))));
         let ink = if join.is_some() { WHITE } else { GREY };
-        let text = join.as_deref().unwrap_or("No meeting");
+        let text = join.as_deref().or(hidden.as_deref()).unwrap_or("No meeting");
         self.button(&mut f, at(3), Some(("\u{e714}", 16.0)), text, [PLATE, ink], if call.is_some() { Act::App } else { Act::Join }, text, press);
         if join.is_none() {
             f.buttons.pop();
+            f.says += &hidden.map_or(String::new(), |words| format!(", {words}"));
         }
 
-        if let Some(week) = week {
-            let y = self.px(141.0);
+        self.own(&mut f, &now.own, press);
+        if let Some(team) = &now.team {
+            self.who(&mut f, team, week, more, press);
+        } else if let Some(week) = week {
+            let y = self.px(more + 146.0);
             self.words("Claude, this week", 13.0, 400, 140.0).draw(&mut f.picture, self.px(18.0), y, GREY);
-            let mut line = self.area([140.0, 138.0, 172.0, 6.0]);
+            let mut line = self.area([140.0, more + 143.0, 172.0, 6.0]);
             f.picture.round_box(line, line[3] / 2.0, PLATE);
             line[2] = (line[2] * week.min(100) as f32 / 100.0).max(line[3]);
             let colour = if week >= 85 { ORANGE } else { WHITE };
@@ -498,6 +634,26 @@ impl Artist {
             f.says += &format!(", Claude's week {week} %");
         }
         f
+    }
+
+    /// The own buttons of the person: one row of round ones with their names below.
+    fn own(&self, f: &mut Face, all: &[Tile], press: Press) {
+        let wide = (352.0 / all.len().max(1) as f32).min(88.0);
+        let left = (376.0 - wide * all.len() as f32) / 2.0;
+        for (n, tile) in all.iter().enumerate() {
+            let (middle, act) = (left + wide * (n as f32 + 0.5), Act::Own(n as u8));
+            self.button(f, [middle - 22.0, 132.0, 44.0, 44.0], tile.icon.is_none().then_some((&tile.sign.to_string(), 18.0)), "", [PLATE, WHITE], act, &tile.name, press);
+            if let Some(icon) = &tile.icon {
+                let size = self.px(24.0);
+                f.picture.lay(&icon.sized(size, size), self.px(middle) - size / 2, self.px(154.0) - size / 2, 1.0);
+            }
+            let name = self.words(&tile.name, 11.0, 400, wide - 6.0);
+            name.draw(&mut f.picture, self.px(middle) - name.w / 2, self.px(186.0), GREY);
+            // The name belongs to the button.
+            if let Some(b) = f.buttons.last_mut() {
+                b.area = self.area([left + wide * n as f32, 128.0, wide, 68.0]).map(|v| v as i32);
+            }
+        }
     }
 
     /// The bars that say that music plays. `right` and `middle` say where they stand.
@@ -538,13 +694,19 @@ impl Artist {
 
     /// A sign at the left and what Claude does.
     fn claude(&self, sign: &str, text: &str, project: &str, colour: u32, mark: u32, press: Press) -> Face {
-        let words = [(text, colour, 160.0), (project, GREY, 110.0)];
-        let mut f = self.line(Some(Picture::default()), &words[..if project.is_empty() { 1 } else { 2 }]);
+        let mut f = self.line(Some(Picture::default()), &[(text, colour, 160.0)]);
         f.badge = None;
-        // The cross, round, in the right end of the pill.
-        let wide = f.picture.w as f32 / self.scale;
-        f.picture = f.picture.wider(f.picture.w + self.px(20.0));
-        self.button(&mut f, [wide - 4.0, 6.0, 24.0, 24.0], Some(("\u{e711}", 10.0)), "", [PLATE, GREY], Act::Close, "Close", press);
+        let mut end = f.picture.w - self.px(14.0);
+        let project = (!project.is_empty()).then(|| self.words(project, 13.0, 600, 110.0));
+        let at = end + self.px(5.0);
+        end = project.as_ref().map_or(end, |p| at + p.w);
+        // The cross in the round end of the pill, as far from the edge at the side as above and below.
+        let cross = (end as f32 / self.scale).ceil() + 3.0;
+        f.picture = f.picture.wider(self.px(cross + 24.0 + 6.0));
+        if let Some(project) = project {
+            project.draw(&mut f.picture, at, self.px(SMALL / 2.0), GREY);
+        }
+        self.button(&mut f, [cross, 6.0, 24.0, 24.0], Some(("\u{e711}", 10.0)), "", [0, GREY], Act::Close, "Close", press);
         let sign = self.pen.sign(sign, self.px(18.0) as f32);
         sign.draw(&mut f.picture, self.px(20.0) - sign.w / 2, self.px(SMALL / 2.0), mark);
         f
@@ -580,6 +742,7 @@ impl Artist {
                 ring.ring([0.0, 0.0, ring.w as f32, ring.h as f32], 3.0 * self.scale, 1.0, ORANGE);
                 (self.line(Some(ring), &[("Time is up", ORANGE, 160.0)]), "Time is up".into())
             }
+            Own(name, said, bad) => (self.line(None, &[(name, WHITE, 130.0), (said, if *bad { ORANGE } else { GREY }, 250.0)]), format!("{name}: {said}")),
             Finished(project) => (self.claude("\u{e73e}", "Claude finished", project, WHITE, GREEN, press), format!("Claude finished {project}")),
             Asks(project) => (self.claude("\u{e897}", "Claude needs you", project, ORANGE, ORANGE, press), format!("Claude needs you {project}")),
         };
@@ -587,15 +750,21 @@ impl Artist {
         Some(f)
     }
 
-    /// The badge, a title and a second line, as every large one but the music begins.
-    #[allow(clippy::too_many_arguments)]
-    fn head(&self, thing: Thing, now: &Now, h: f32, title: &str, second: &str, colour: u32, most: f32) -> Face {
-        let mut f = self.blank(WIDE, h);
-        f.badge = Some((self.badge(thing, now, 44.0), [self.px(18.0); 2]));
-        self.words(title, 15.0, 600, most).draw(&mut f.picture, self.px(75.0), self.px(31.0), WHITE);
-        self.words(second, 13.0, 400, most).draw(&mut f.picture, self.px(75.0), self.px(51.0), colour);
+    /// An empty card with its badge.
+    fn card(&self, thing: Thing, now: &Now, w: f32) -> Face {
+        let mut f = self.blank(w, ROW);
+        f.badge = Some((self.badge(thing, now, 28.0), [self.px(8.0); 2]));
         f.says = self.says(thing, now);
         f
+    }
+
+    /// Words in a card, and how wide they are at 100 %. Numbers that run have the place of `longest`.
+    fn cell(&self, text: &str, longest: &str, size: f32, most: f32) -> (Words, f32) {
+        let words = self.words(text, size, 600, most);
+        // All digits are as wide as a 0.
+        let steady = self.words(&longest.replace(|c: char| c.is_ascii_digit(), "0"), size, 600, most).w;
+        let wide = words.w.max(steady) as f32 / self.scale;
+        (words, wide.ceil())
     }
 
     /// A button with a sign, a word or both. `name` is what a screen reader says.
@@ -609,9 +778,10 @@ impl Artist {
             Some((a, false)) if a == act => f.picture.round_box(area, round, if ground >> 24 > 0x80 { 0x24ff_ffff } else { 0x1fff_ffff }),
             _ => {}
         }
-        let sign = sign.map(|(sign, size)| self.sign(sign, size));
+        // Filled, a window with an arrow is only a box.
+        let sign = sign.map(|(sign, size)| if sign == OPEN { self.pen.sign(sign, self.px(size) as f32) } else { self.sign(sign, size) });
         let words = (!text.is_empty()).then(|| self.words(text, 13.0, 600, WIDE));
-        let gap = if sign.is_some() && words.is_some() { self.px(7.0) } else { 0 };
+        let gap = if sign.is_some() && words.is_some() { self.px(2.0) } else { 0 };
         let wide = sign.as_ref().map_or(0, |s| s.w) + gap + words.as_ref().map_or(0, |w| w.w);
         let (mut x, y) = ((area[0] + (area[2] - wide as f32) / 2.0).round() as i32, (area[1] + area[3] / 2.0) as i32);
         for part in [sign, words].into_iter().flatten() {
@@ -627,107 +797,155 @@ impl Artist {
         Some(match thing {
             Thing::Music => self.music(now, press)?,
             Thing::Call => {
-                let call = now.call.as_ref()?;
-                let mut second = clock(time.saturating_sub(call.since) / 1000);
-                if call.muted {
-                    second += "  Microphone off for all apps";
+                let (call, off) = (now.call.as_ref()?, mic(now));
+                let text = clock(time.saturating_sub(call.since) / 1000);
+                let (words, wide) = self.cell(&text, &text, 15.0, 90.0);
+                // Muted only in the app, the way back is in the app too. This microphone would go on top of it.
+                let there = !call.muted && (now.quiet().is_some() || now.lost().is_some());
+                let (colours, lost) = match off {
+                    Some(RED) => (tinted(RED), false),
+                    Some(grey) => ([PLATE, grey], true),
+                    None => (plain, false),
+                };
+                let key = if lost { 42.0 } else { KEY };
+                let open = call.window != 0;
+                let mut f = self.card(thing, now, 44.0 + wide + 10.0 + key + if open { 6.0 + KEY } else { 0.0 } + 6.0);
+                words.draw(&mut f.picture, self.px(44.0), self.px(ROW / 2.0), off.unwrap_or(GREEN));
+                let (x, sign) = (54.0 + wide, if off.is_some() { "\u{f781}" } else { "\u{ec71}" });
+                let name = match muted_in(now).filter(|_| there) {
+                    Some(words) if open => format!("{words}. {}", if lost { "Open it to look" } else { "Open it to unmute" }),
+                    Some(words) => words,
+                    _ if call.muted => "Turn the microphone on for all apps".into(),
+                    _ => "Mute for all apps".into(),
+                };
+                let act = if there { Act::There } else { Act::Mute };
+                self.button(&mut f, [x, 6.0, key, KEY], Some((sign, 16.0)), if lost { "?" } else { "" }, colours, act, &name, press);
+                if there && !open {
+                    f.buttons.pop(); // only a sign: no window is known to open
                 }
-                let mut f = self.head(thing, now, 134.0, &call.app, &second, if call.muted { ORANGE } else { GREEN }, 266.0);
-                let (sign, text, look) = if call.muted { ("\u{f781}", "Unmute", [WHITE, BLACK]) } else { ("\u{ec71}", "Mute for all apps", plain) };
-                let wide = if call.window != 0 { 157.0 } else { 324.0 };
-                self.button(&mut f, [18.0, 80.0, wide, 36.0], Some((sign, 16.0)), text, look, Act::Mute, &format!("{text}, microphone"), press);
-                if call.window != 0 {
-                    let text = format!("Open {}", call.app);
-                    let short = if self.words(&text, 13.0, 600, WIDE).w > self.px(135.0) { "Open app" } else { &text };
-                    self.button(&mut f, [185.0, 80.0, 157.0, 36.0], None, short, plain, Act::App, &text, press);
+                if open {
+                    self.button(&mut f, [x + key + 6.0, 6.0, KEY, KEY], Some((OPEN, 15.0)), "", plain, Act::App, &format!("Open {}", call.app), press);
                 }
                 f
             }
             Thing::Meeting => {
                 let m = now.meeting()?;
-                let end = if m.end > m.start { format!(" to {}", time_of_day(m.end)) } else { String::new() };
-                let second = format!("{}{end}, {}", time_of_day(m.start), until(m.start, time));
-                let most = if m.join.is_some() { 188.0 } else { 266.0 };
-                let mut f = self.head(thing, now, 80.0, &m.title, &second, GREY, most);
+                let (when, wide) = self.cell(&until(m.start, time), "", 13.0, 110.0);
+                let join = if m.join.is_some() { 10.0 + 50.0 + 8.0 } else { 14.0 };
+                // The time is never cut, the title has what is left.
+                let title = self.words(&m.title, 13.0, 600, WIDE - 44.0 - 8.0 - wide - join);
+                let x = 44.0 + (title.w as f32 / self.scale).ceil() + 8.0;
+                let mut f = self.card(thing, now, x + wide + join);
+                title.draw(&mut f.picture, self.px(44.0), self.px(ROW / 2.0), WHITE);
+                when.draw(&mut f.picture, self.px(x), self.px(ROW / 2.0), GREY);
                 if m.join.is_some() {
-                    self.button(&mut f, [272.0, 22.0, 68.0, 36.0], None, "Join", [GREEN, BLACK], Act::Join, "Join the meeting", press);
+                    self.button(&mut f, [x + wide + 10.0, 8.0, 50.0, 28.0], None, "Join", [GREEN, BLACK], Act::Join, &format!("Join {}", m.title), press);
                 }
                 f
             }
             Thing::Timer => {
                 let t = now.timer.as_ref()?;
-                let mut f = self.blank(WIDE, 80.0);
                 let up = t.left(time) == 0;
+                let end = "Time is up";
+                let longest = self.cell(end, &clock(t.whole.div_ceil(1000)), 15.0, 100.0).1;
+                let text = if up { end.into() } else { left(t, time) };
+                let (words, x) = (self.words(&text, 15.0, 600, 100.0), 46.0 + longest + 10.0);
+                let mut f = self.card(thing, now, x + 58.0 + 6.0 + KEY + 6.0);
                 // At the end no button takes another place, so a second click never hits a wrong one.
                 if up {
-                    f.badge = Some((self.badge(thing, now, 44.0), [self.px(18.0); 2]));
-                    let bell = self.sign("\u{ea8f}", 18.0);
-                    bell.draw(&mut f.picture, self.px(40.0) - bell.w / 2, self.px(40.0), ORANGE);
+                    let bell = self.sign("\u{ea8f}", 14.0);
+                    bell.draw(&mut f.picture, self.px(22.0) - bell.w / 2, self.px(ROW / 2.0), ORANGE);
                 } else {
+                    f.badge = None;
                     let (sign, name) = if t.paused.is_some() { ("\u{f5b0}", "Go on") } else { ("\u{f8ae}", "Pause") };
-                    self.button(&mut f, [18.0, 18.0, 44.0, 44.0], Some((sign, 18.0)), "", tinted(ORANGE), Act::Pause, name, press);
+                    self.button(&mut f, [6.0, 6.0, KEY, KEY], Some((sign, 15.0)), "", plain, Act::Pause, name, press);
                 }
-                self.button(&mut f, [72.0, 18.0, 44.0, 44.0], None, "", tinted(RED), Act::End, "End the timer", press);
-                f.picture.cross(self.area([87.0, 33.0, 14.0, 14.0]), 2.5 * self.scale, RED);
-                self.button(&mut f, [126.0, 22.0, 68.0, 36.0], None, "+1 min", plain, Act::More, "Add 1 minute", press);
-                let (text, size) = if up { ("Time is up".into(), 22.0) } else { (left(t, time), 34.0) };
-                let words = self.words(&text, size, 600, 150.0);
-                words.draw(&mut f.picture, self.px(338.0) - words.w, self.px(40.0), if t.paused.is_some() { GREY } else { ORANGE });
-                f.says = self.says(thing, now);
+                words.draw(&mut f.picture, self.px(46.0), self.px(ROW / 2.0), if t.paused.is_some() { GREY } else { WHITE });
+                self.button(&mut f, [x, 6.0, 58.0, KEY], None, "+1 min", plain, Act::More, "Add 1 minute", press);
+                self.button(&mut f, [x + 64.0, 6.0, KEY, KEY], None, "", plain, Act::End, "End the timer", press);
+                f.picture.cross(self.area([x + 75.0, 17.0, 10.0, 10.0]), 2.0 * self.scale, WHITE);
                 f
             }
             Thing::Copying => {
                 let c = now.copying.as_ref()?;
-                let what = if c.what.is_empty() { "Copying files" } else { &c.what };
-                let mut f = self.head(thing, now, 80.0, what, &c.left, GREY, 188.0);
-                let percent = self.words(&format!("{}%", c.percent), 11.0, 600, 44.0);
-                percent.draw(&mut f.picture, self.px(40.0) - percent.w / 2, self.px(40.0), WHITE);
-                self.button(&mut f, [272.0, 22.0, 68.0, 36.0], None, "Show", plain, Act::Window, "Show the window of this copy", press);
+                let mut f = self.card(thing, now, WIDE);
+                let (percent, wide) = self.cell(&format!("{}%", c.percent), "100%", 13.0, 60.0);
+                percent.draw(&mut f.picture, self.px(44.0), self.px(ROW / 2.0), WHITE);
+                let (x, key) = (44.0 + wide + 8.0, WIDE - KEY - 6.0);
+                self.words(&c.left, 13.0, 400, key - 8.0 - x).draw(&mut f.picture, self.px(x), self.px(ROW / 2.0), GREY);
+                self.button(&mut f, [key, 6.0, KEY, KEY], Some((OPEN, 15.0)), "", plain, Act::Window, "Show the window of this copy", press);
                 f
             }
             Thing::Privacy => {
                 let app = [&now.uses.camera, &now.uses.microphone].into_iter().flatten().next()?;
-                self.head(thing, now, 80.0, &self.in_use(now), app, GREY, 266.0)
+                let both = now.uses.camera.is_some() && now.uses.microphone.is_some();
+                let after = if both { 8.0 + 16.0 + 14.0 } else { 14.0 };
+                let (words, wide) = self.cell(app, "", 13.0, WIDE - 44.0 - after);
+                let mut f = self.card(thing, now, 44.0 + wide + after);
+                words.draw(&mut f.picture, self.px(44.0), self.px(ROW / 2.0), WHITE);
+                if both {
+                    let sign = self.sign("\u{ec71}", 16.0);
+                    sign.draw(&mut f.picture, self.px(44.0 + wide + 8.0), self.px(ROW / 2.0), ORANGE);
+                }
+                f
             }
         })
     }
 
-    /// Picture and title lead to what plays, the buttons stand beside them.
+    /// Picture and title lead to what plays, the buttons and how far it is stand below them.
     fn music(&self, now: &Now, press: Press) -> Option<Face> {
         let m = now.music.as_ref()?;
-        let known = m.length > 0;
-        let mut f = self.blank(WIDE, if known { 98.0 } else { 72.0 });
+        // Without a length and with nothing but play there is nothing for a second row.
+        let one = m.length == 0 && !m.can[0] && !m.can[2];
+        let (mut x, y) = if one { (WIDE - 38.0 - KEY, 8.0) } else { (12.0, 44.0) };
+        let text = if one { x } else { WIDE - 4.0 };
+        // The lower row sits in the big round corners, so it begins further in.
+        let more = if one { WIDE - 38.0 } else { WIDE - 12.0 - KEY };
+        let mut f = self.blank(WIDE, if one { ROW } else { TWO });
         let play = if m.playing { ("\u{f8ae}", "Pause") } else { ("\u{f5b0}", "Play") };
-        let mut x = 318.0;
-        self.button(&mut f, [x, 20.0, 32.0, 32.0], Some(("\u{e712}", 16.0)), "", [0, GREY], Act::Tools, "More", press);
-        let all = [("\u{f8ac}", 16.0, Act::Back, "Previous"), (play.0, 20.0, Act::Play, play.1), ("\u{f8ad}", 16.0, Act::Next, "Next")];
-        for ((sign, size, act, name), can) in all.into_iter().zip(m.can).rev() {
-            if can {
-                x -= 32.0;
-                self.button(&mut f, [x, 20.0, 32.0, 32.0], Some((sign, size)), "", [0, WHITE], act, name, press);
-            }
+        self.button(&mut f, [more, y, KEY, 28.0], Some(("\u{e712}", 16.0)), "", [0, GREY], Act::Tools, "More", press);
+        let all = [("\u{f8ac}", 15.0, Act::Back, "Previous"), (play.0, 18.0, Act::Play, play.1), ("\u{f8ad}", 15.0, Act::Next, "Next")];
+        for ((sign, size, act, name), _) in all.into_iter().zip(m.can).filter(|(_, can)| *can) {
+            self.button(&mut f, [x, y, KEY, 28.0], Some((sign, size)), "", [0, WHITE], act, name, press);
+            x += KEY;
         }
-        self.button(&mut f, [8.0, 8.0, x - 12.0, 56.0], None, "", [0, WHITE], Act::Go, &format!("Go to {}", m.title), press);
-        f.badge = Some((self.badge(Thing::Music, now, 44.0), [self.px(14.0); 2]));
-        let (most, two) = (x - 78.0, !m.artist.trim().is_empty());
-        self.words(&m.title, 14.0, 600, most).draw(&mut f.picture, self.px(70.0), self.px(if two { 27.0 } else { 36.0 }), WHITE);
+        self.button(&mut f, [6.0, 6.0, text - 8.0, if one { 32.0 } else { 36.0 }], None, "", [0, WHITE], Act::Go, &format!("Go to {}", m.title), press);
+        f.badge = Some((self.badge(Thing::Music, now, 28.0), [self.px(12.0), self.px(if one { 8.0 } else { 10.0 })]));
+        let (most, two) = (text - 48.0 - 11.0, !m.artist.trim().is_empty());
+        self.words(&m.title, 13.0, 600, most).draw(&mut f.picture, self.px(48.0), self.px(if two { 15.0 } else { 23.0 }), WHITE);
         if two {
-            self.words(&m.artist, 12.0, 400, most).draw(&mut f.picture, self.px(70.0), self.px(46.0), GREY);
+            self.words(&m.artist, 12.0, 400, most).draw(&mut f.picture, self.px(48.0), self.px(31.0), GREY);
         }
-        if known {
-            let at = m.at(now.time);
-            let (done, rest) = (self.words(&clock(at / 1000), 11.0, 600, 60.0), self.words(&format!("-{}", clock((m.length - at) / 1000)), 11.0, 600, 60.0));
-            let middle = self.px(78.0);
-            done.draw(&mut f.picture, self.px(20.0), middle, GREY);
-            rest.draw(&mut f.picture, self.px(340.0) - rest.w, middle, GREY);
-            let mut line = self.area([64.0, 76.0, 232.0, 4.0]);
+        if m.length > 0 {
+            let mut line = self.area([x + 8.0, 56.0, more - 8.0 - x - 8.0, 4.0]);
             f.picture.round_box(line, line[3] / 2.0, PLATE);
-            line[2] = (line[2] * at as f32 / m.length as f32).max(line[3]);
+            line[2] = (line[2] * m.at(now.time) as f32 / m.length as f32).max(line[3]);
             f.picture.round_box(line, line[3] / 2.0, WHITE);
         }
         f.says = self.says(Thing::Music, now);
         Some(f)
     }
+}
+
+/// Who muted, for a screen reader. The words of a call say it themselves.
+fn off_says(now: &Now) -> String {
+    match (now.quiet(), now.lost()) {
+        (Some(app), _) => format!(", muted in {app}"),
+        (_, Some(call)) if call.blind => format!(", can't see if you're muted in {}", call.app),
+        (_, Some(call)) => format!(", was muted in {}, can't see it now", call.app),
+        _ => if now.muted { ", microphone off" } else { "" }.into(),
+    }
+}
+
+/// The same for a call itself. None when they did not mute in its app.
+fn muted_in(now: &Now) -> Option<String> {
+    let unsure = |c: &Call| if c.blind { format!("Can't see if you're muted in {}", c.app) } else { format!("Was muted in {}. Can't see it now", c.app) };
+    now.quiet().map(|app| format!("Muted in {app}")).or_else(|| now.lost().map(unsure))
+}
+
+/// The colour of a crossed microphone, None without one. Red is a promise that nobody hears the person, grey says that it was so, or that nobody knows.
+fn mic(now: &Now) -> Option<u32> {
+    if now.off() { Some(RED) } else { now.lost().map(|_| GREY) }
 }
 
 #[cfg(test)]
@@ -745,6 +963,51 @@ mod tiny_tests {
     }
 
     #[test]
+    fn over_a_title_bar_every_activity_says_the_one_thing_that_matters() {
+        use crate::now::{Copying, Meeting, Music};
+        use Bit::{Needs, Runs};
+        let artist = Artist::new(1.5).unwrap();
+        let brief = |now: &Now, first, second| artist.main(Form::Brief(first, second), now, None).unwrap();
+        let has = |f: &Face, colour| f.picture.px.contains(&colour) || f.badge.as_ref().is_some_and(|b| b.0.px.contains(&colour));
+        let only = |f: &Face, colour| [GREEN, RED, ORANGE, PURPLE].iter().all(|c| has(f, *c) == (*c == colour));
+        let base = || Now {
+            time: 10_000_000,
+            call: Some(Call { app: "Zoom".into(), since: 9_000_000, ..Call::default() }),
+            meetings: vec![Meeting { title: "Design review".into(), start: 10_480_000, ..Meeting::default() }],
+            timer: Some(Timer { end: 10_252_000, paused: None, whole: 600_000, told: false }),
+            copying: Some(Copying { percent: 63, ..Copying::default() }),
+            music: Some(Music { title: "Paper Lanterns".into(), ..Music::default() }),
+            ..Now::default()
+        };
+        let now = base();
+        for (bit, colour) in [(Needs, ORANGE), (Runs(Thing::Call), GREEN), (Runs(Thing::Copying), PURPLE), (Runs(Thing::Timer), WHITE), (Runs(Thing::Meeting), WHITE), (Runs(Thing::Privacy), WHITE)] {
+            let f = brief(&now, bit, None);
+            assert!(only(&f, colour) && !f.says.is_empty() && f.picture.h == artist.px(BRIEF), "{bit:?}");
+            assert!(f.picture.w < artist.px(110.0), "{bit:?} is {} px wide", f.picture.w);
+        }
+        let at = time_of_day(10_480_000);
+        assert!(brief(&now, Runs(Thing::Meeting), None).says.starts_with(&format!("Design review, {at}, ")), "no end is known");
+        let mut ends = base();
+        ends.meetings[0].end = 12_280_000;
+        assert!(brief(&ends, Runs(Thing::Meeting), None).says.starts_with(&format!("Design review, {at} to {}, ", time_of_day(12_280_000))));
+        let off = Now { muted: true, ..base() };
+        assert!(only(&brief(&off, Runs(Thing::Call), None), RED), "muted in a call: all of it is red");
+        assert!(only(&brief(&off, Runs(Thing::Timer), None), RED), "and without a call it still shows");
+        let wide = |now: &Now, second| brief(now, Runs(Thing::Timer), Some(second)).picture.w;
+        assert!([Runs(Thing::Call), Runs(Thing::Privacy)].iter().all(|b| wide(&off, *b) == wide(&now, *b)), "one crossed microphone is enough");
+        // It stands still while the numbers run, also from ten minutes to nine.
+        let wide = |left: u64, whole| brief(&Now { timer: Some(Timer { end: 10_000_000 + left, paused: None, whole, told: false }), ..base() }, Runs(Thing::Timer), None).picture.w;
+        assert!([599_000, 111_000, 9_000].iter().all(|l: &u64| wide(*l, 600_000) == wide(600_000, 600_000)));
+        assert!(wide(7_199_000, 7_200_000) > wide(600_000, 600_000));
+        // A long title would lie on the tabs of a browser.
+        let song = |title: &str| brief(&Now { music: Some(Music { title: title.into(), ..Music::default() }), ..base() }, Runs(Thing::Music), None);
+        let (short, long, none) = (song("Paper Lanterns"), song("Rain on a tin roof, two hours of quiet"), song(""));
+        assert!(short.picture.w > long.picture.w && long.picture.w == none.picture.w && long.bars.is_some() && long.says.contains("two hours"));
+        let two = brief(&now, Runs(Thing::Timer), Some(Needs));
+        assert!(has(&two, ORANGE) && two.says.ends_with("Claude needs you") && two.picture.w > brief(&now, Runs(Thing::Timer), None).picture.w);
+    }
+
+    #[test]
     fn the_line_is_blue_at_rest_and_changes_for_a_question_and_a_muted_microphone() {
         let artist = Artist::new(1.0).unwrap();
         for (muted, waiting, colour) in [(false, false, BLUE), (false, true, ORANGE), (true, true, RED)] {
@@ -755,18 +1018,172 @@ mod tiny_tests {
         let call = artist.tiny(Thing::Call, &Now::default()).picture.px;
         assert!(call.contains(&GREEN) && !call.contains(&BLUE), "a call does not look like rest");
         let off = artist.tiny(Thing::Call, &Now { muted: true, ..Now::default() }).picture.px;
-        assert!(off.contains(&GREEN) && off.contains(&RED), "muted in a call: both");
+        assert!(!off.contains(&GREEN) && off.contains(&RED), "muted in a call: the whole line");
+        // The same when the person muted in the app. Not known is not muted, and after the call the line is at rest.
+        let call = |quiet, over| Now { call: Some(crate::now::Call { app: "Google Meet".into(), quiet, over, ..Default::default() }), waiting: true, ..Now::default() };
+        for (quiet, colour) in [(None, GREEN), (Some(false), GREEN), (Some(true), RED)] {
+            let f = artist.tiny(Thing::Call, &call(quiet, 0));
+            assert!([BLUE, GREEN, ORANGE, RED].iter().all(|c| f.picture.px.contains(c) == (*c == colour)), "{quiet:?}");
+        }
+        assert!(!call(Some(true), 5).off(), "the call is over");
+        // Full red only while the button is seen. Not seen, not answered: dimmed, and never red again by itself.
+        use crate::watch::Seen;
+        let mut now = call(None, 0);
+        now.timer = Some(Timer { end: 252_000, paused: None, whole: 600_000, told: false });
+        let (muted, open, unclear, gone) = (Some(Seen { call: true, muted: Some(true) }), Some(Seen { call: true, muted: Some(false) }), Some(Seen { call: true, muted: None }), Some(Seen::default()));
+        for (n, (seen, colour)) in [(unclear, GREEN), (muted, RED), (unclear, DIM), (gone, DIM), (None, DIM), (unclear, DIM), (muted, RED), (None, DIM), (open, GREEN), (gone, GREEN), (None, GREEN)].into_iter().enumerate() {
+            now.call.as_mut().unwrap().looked(seen);
+            let f = artist.tiny(Thing::Call, &now);
+            assert!([GREEN, RED, DIM, ORANGE].iter().all(|c| f.picture.px.contains(c) == (*c == colour)), "{n}: {seen:?}");
+            let says = "Was muted in Google Meet. Can't see it now";
+            assert_eq!((f.says.contains(says), now.off(), now.lost().is_some()), (colour == DIM, colour == RED, colour == DIM));
+            let all = [Form::Large(Thing::Call), Form::Small(Thing::Call, None), Form::Small(Thing::Timer, None), Form::Brief(Bit::Runs(Thing::Call), None), Form::Brief(Bit::Runs(Thing::Timer), None)];
+            for form in all {
+                let f = artist.main(form, &now, None).unwrap();
+                let red = f.picture.px.contains(&RED) || f.badge.is_some_and(|b| b.0.px.contains(&RED));
+                assert_eq!((red, f.says.to_lowercase().contains("was muted")), (colour == RED, colour == DIM), "{n}: {form:?}");
+            }
+        }
+        // Found behind other tabs: nobody saw its button yet, so no green, and no "was muted" either.
+        let mut found = call(None, 0);
+        found.call.as_mut().unwrap().blind = true;
+        for form in [Form::Large(Thing::Call), Form::Small(Thing::Call, None), Form::Tiny(Thing::Call)] {
+            let f = artist.main(form, &found, None).unwrap();
+            assert!(f.says.to_lowercase().contains("can't see if you're muted in google meet"), "{form:?}: {}", f.says);
+            assert!(!f.picture.px.contains(&GREEN) && !f.picture.px.contains(&RED), "{form:?}");
+        }
+        let tools = artist.main(Form::Tools, &found, None).unwrap().says;
+        assert!(tools.contains("Call in Google Meet") && !tools.contains("No meeting"), "{tools}");
+        found.call.as_mut().unwrap().window = 1;
+        let tools = artist.main(Form::Tools, &found, None).unwrap();
+        assert!(tools.buttons.iter().any(|b| b.act == Act::App && b.name == "Open Google Meet"));
+        found.call.as_mut().unwrap().looked(open);
+        assert!(artist.tiny(Thing::Call, &found).picture.px.contains(&GREEN), "its button was seen");
+        now.call.as_mut().unwrap().looked(muted);
+        now.call.as_mut().unwrap().looked(None);
+        now.muted = true;
+        assert!(now.off() && now.lost().is_none(), "the microphone itself is off: that is sure");
+        let says = |now: &Now| artist.main(Form::Large(Thing::Call), now, None).unwrap().says;
+        let mut now = call(Some(true), 0);
+        assert!(says(&now).contains("Muted in Google Meet") && !says(&now).contains("all apps"));
+        let panel = artist.main(Form::Large(Thing::Call), &now, None).unwrap().picture.px;
+        assert!(panel.contains(&RED) && !panel.contains(&ORANGE), "orange is only for what needs the person");
+        now.muted = true;
+        now.call.iter_mut().for_each(|c| c.muted = true);
+        assert!(says(&now).contains("all apps") && !says(&now).contains("Muted in"));
     }
 
     #[test]
     fn the_music_card_leads_to_what_plays_and_has_only_buttons_that_work() {
         let artist = Artist::new(1.0).unwrap();
-        for (can, acts) in [([false, true, false], vec![Act::Tools, Act::Play, Act::Go]), ([true; 3], vec![Act::Tools, Act::Next, Act::Play, Act::Back, Act::Go])] {
+        for (can, acts) in [([false, true, false], vec![Act::Tools, Act::Play, Act::Go]), ([true; 3], vec![Act::Tools, Act::Back, Act::Play, Act::Next, Act::Go])] {
             let music = crate::now::Music { title: "Episode 12".into(), length: 60_000, can, ..Default::default() };
             let f = artist.main(Form::Large(Thing::Music), &Now { music: Some(music), ..Now::default() }, None).unwrap();
             assert_eq!(f.buttons.iter().map(|b| b.act).collect::<Vec<_>>(), acts);
-            let apart = |a: [i32; 4], b: [i32; 4]| a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0];
-            assert!(f.buttons.iter().enumerate().all(|(i, a)| f.buttons[i + 1..].iter().all(|b| apart(a.area, b.area))), "no button lies on another");
         }
+    }
+
+    /// Every pill and card, also with the mouse on each button: 6 stay free at every edge, and 5 at the round corners,
+    /// whose circle is a little larger than the one of a button 6 away from both edges.
+    #[test]
+    fn nothing_comes_near_the_edge_or_the_round_corners() {
+        use crate::{draw::distance, now::{Music, News::*, Uses}, pictures::full};
+        let long = || "Quarterly planning with the whole Lisbon team".to_string();
+        let call = |c: Call| Now { call: Some(Call { app: "Google Meet".into(), since: 1, window: 1, ..c }), ..full() };
+        let all = |mut now: Now| {
+            (now.week, now.team, now.own) = (Some((62, u64::MAX)), Some(crate::claude::made_up(now.time)), crate::own::invented(6));
+            now
+        };
+        let few = |now: Now| Now { music: now.music.map(|m| Music { length: 0, can: [false, true, false], ..m }), timer: now.timer.map(|t| Timer { end: 1, ..t }), ..now };
+        let (camera, microphone) = (Some("Camera".to_string()), Some("Camera".to_string()));
+        let states = [full(), all(full()), Now { team: None, ..all(full()) }, few(full()), Now::default(), Now { muted: true, ..full() }, call(Call { blind: true, ..Call::default() }), call(Call { quiet: Some(true), ..Call::default() }), Now { uses: Uses { camera, microphone }, ..full() }];
+        let things = [Thing::Call, Thing::Meeting, Thing::Timer, Thing::Copying, Thing::Music, Thing::Privacy];
+        let mut forms: Vec<(Form, std::rc::Rc<Now>)> = vec![];
+        for now in states.map(std::rc::Rc::new) {
+            forms.extend(things.iter().flat_map(|t| [Form::Small(*t, None), Form::Large(*t), Form::Brief(Bit::Runs(*t), None), Form::Brief(Bit::Needs, Some(Bit::Runs(*t)))]).chain([Form::Tools, Form::Clock]).map(|f| (f, now.clone())));
+        }
+        for news in [Volume(100, false), Volume(0, true), Brightness(100), Power(true, 100), Low(4), Joined(long(), Some(100)), Joined("i".into(), None), TimeUp, Own(long(), "Not found. Was it moved or deleted?", true), Finished(String::new()), Finished("Website".into()), Finished(long()), Asks("i".into()), Asks(long())] {
+            forms.push((Form::News, Now { news: Some(news), ..full() }.into()));
+        }
+        let mut wrong = vec![];
+        for scale in [1.0, 1.5, 2.0] {
+            let artist = Artist::new(scale).unwrap();
+            for (form, now) in &forms {
+                let Some(rest) = artist.main(*form, now, None) else { continue };
+                for press in std::iter::once(None).chain(rest.buttons.iter().map(|b| Some((b.act, true)))) {
+                    let f = artist.main(*form, now, press).unwrap();
+                    let (w, h) = (f.picture.w, f.picture.h);
+                    let mut seen = f.picture.clone();
+                    if let Some((badge, [x, y])) = &f.badge {
+                        seen.lay(badge, *x, *y, 1.0);
+                    }
+                    for area in f.bars.iter().map(|b| b.area).chain(f.buttons.iter().map(|b| b.area)) {
+                        // The ends of a button are round.
+                        let area = area.map(|v| v as f32);
+                        seen.round_box(area, area[2].min(area[3]) / 2.0, 0xffff_ffff);
+                    }
+                    // A piece over a title bar is only 22 high: its words have less above and below.
+                    let (edge, high) = (6.0 * scale - 1.0, if matches!(form, Form::Brief(..)) { 2.0 } else { 6.0 } * scale - 1.0);
+                    let round = ((h as f32 + 4.0 * scale) / 2.0).min(ROUND * scale);
+                    let (mut sides, mut corner) = ([w, h, w, h], f32::MAX);
+                    for (i, _) in seen.px.iter().enumerate().filter(|(_, c)| **c >> 24 > 8) {
+                        let (x, y) = (i as i32 % w, i as i32 / w);
+                        sides = [sides[0].min(x), sides[1].min(y), sides[2].min(w - 1 - x), sides[3].min(h - 1 - y)];
+                        corner = corner.min(-distance(x as f32 + 0.5, y as f32 + 0.5, [0.0, -500.0, w as f32, h as f32 + 500.0], round));
+                    }
+                    let [left, top, right, bottom] = sides.map(|v| v as f32);
+                    if left.min(right) < edge || top.min(bottom) < high || corner < high.min(5.0 * scale - 1.0) {
+                        wrong.push(format!("{form:?} {:?} {press:?} at {scale}: {sides:?}, corner {corner:.1}", now.news));
+                    }
+                }
+            }
+        }
+        wrong.sort();
+        wrong.dedup();
+        assert!(wrong.is_empty(), "closer to the edge than 6:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn an_opened_card_is_small_and_every_sign_in_it_has_a_name() {
+        use crate::now::{Copying, Meeting, Music, Uses};
+        let long = "Quarterly planning with the whole Lisbon team, second part";
+        let call = |since, quiet, lost, window| Some(Call { app: long.into(), since, quiet, lost, window, ..Call::default() });
+        let base = || Now {
+            time: 100_000_000,
+            call: call(10_000, Some(true), true, 1),
+            meetings: vec![Meeting { title: long.into(), start: 100_000_000 + 10 * 60_000, join: Some("https://example.com".into()), ..Meeting::default() }],
+            timer: Some(Timer { end: 190_000_000, paused: None, whole: 90_000_000, told: false }),
+            copying: Some(Copying { percent: 100, what: long.into(), left: "About 2 hours and 45 minutes left".into(), window: 1 }),
+            music: Some(Music { title: long.into(), artist: long.into(), length: 60_000, can: [true; 3], ..Music::default() }),
+            uses: Uses { camera: Some(long.into()), microphone: Some(long.into()) },
+            ..Now::default()
+        };
+        let apart = |a: [i32; 4], b: [i32; 4]| a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1];
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let artist = Artist::new(scale).unwrap();
+            for now in [base(), Now { call: call(99_990_000, None, false, 0), timer: Some(Timer { end: 1, paused: None, whole: 60_000, told: true }), music: Some(Music { title: long.into(), artist: long.into(), can: [false, true, false], ..Music::default() }), ..base() }] {
+                for thing in [Thing::Call, Thing::Meeting, Thing::Timer, Thing::Copying, Thing::Music, Thing::Privacy] {
+                    let f = artist.main(Form::Large(thing), &now, None).unwrap();
+                    let (w, h) = (f.picture.w, f.picture.h);
+                    assert!(w <= artist.px(WIDE) + 1 && h == artist.px(if thing == Thing::Music && now.music.as_ref().unwrap().length > 0 { TWO } else { ROW }), "{thing:?} {w} x {h} at {scale}");
+                    assert!(!f.says.is_empty() && f.buttons.iter().all(|b| !b.name.is_empty() && b.area[0] >= 0 && b.area[0] + b.area[2] <= w && b.area[1] + b.area[3] <= h), "{thing:?}");
+                    assert!(f.buttons.iter().enumerate().all(|(i, a)| f.buttons[i + 1..].iter().all(|b| apart(a.area, b.area))), "no button lies on another: {thing:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_microphone_of_a_call_leads_to_the_place_where_it_was_muted() {
+        let artist = Artist::new(1.0).unwrap();
+        let first = |quiet, lost, muted, window| {
+            let call = Call { app: "Google Meet".into(), quiet, lost, muted, window, ..Call::default() };
+            artist.main(Form::Large(Thing::Call), &Now { muted, call: Some(call), ..Now::default() }, None).unwrap().buttons.into_iter().map(|b| (b.act, b.name)).next()
+        };
+        assert_eq!(first(None, false, false, 1), Some((Act::Mute, "Mute for all apps".into())));
+        assert_eq!(first(Some(true), false, true, 1), Some((Act::Mute, "Turn the microphone on for all apps".into())), "off for all counts first");
+        assert_eq!(first(Some(true), false, false, 1), Some((Act::There, "Muted in Google Meet. Open it to unmute".into())));
+        assert_eq!(first(Some(true), true, false, 1), Some((Act::There, "Was muted in Google Meet. Can't see it now. Open it to look".into())));
+        assert_eq!(first(Some(true), false, false, 0), None, "no window is known: a sign and no button");
     }
 }

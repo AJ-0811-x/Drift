@@ -1,16 +1,17 @@
 //! The window of the island, and the thread on which all of this happens. It sleeps until Windows has something to say.
 use crate::{
-    com,
+    claude, com,
     draw::Picture,
-    face::{Act, Artist, Face, Press},
+    face::{Act, Artist, Face, Press, BRIEF},
     ical::link,
-    now::{Call, News, Now, Timer, Uses, HANGS},
+    now::{Call, News, Now, Timer, Times, Uses, HANGS},
+    own::{self, Own},
     overlay::Overlay,
     place::{Hooks, Place},
     show::{Below, Form, On, Show, Thing},
     speak::{self, Said, SAID},
     stage::Stage,
-    watch::{deaf, meet, tidy, windows as open_windows, Battery, Ears, Microphone, Watch},
+    watch::{choose_call_tab, deaf, in_browser, in_sight, meet, tidy, windows as open_windows, Battery, Ears, Microphone, Muted, Search, Seen, Tab, Watch},
     Settings,
 };
 use drift_engine::Beat;
@@ -18,12 +19,12 @@ use std::{
     cell::RefCell,
     sync::{
         mpsc::{Receiver, Sender},
-        LazyLock,
+        Arc, LazyLock,
     },
     time::Instant,
 };
 use windows::{
-    core::{w, Error, Result, GUID, HSTRING, PCWSTR},
+    core::{w, Error, Result, GUID, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
@@ -38,7 +39,7 @@ use windows::{
         },
         UI::{
             Accessibility::*,
-            Controls::WM_MOUSELEAVE,
+            Controls::*,
             HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
             Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
             Shell::ShellExecuteW,
@@ -252,9 +253,12 @@ fn ended(call: &mut Option<Call>, for_call: &mut bool) -> bool {
 
 pub struct Core {
     pub now: Now,
+    times: Times,
     pub watch: Watch,
     /// What the watcher last heard: whether a question waits, and the week.
     pub claude: (bool, Option<(u8, u64)>),
+    /// Who is working is read only while this is there.
+    looks: Option<Arc<()>>,
     battery: Battery,
     /// The microphone is off because of us.
     pub microphone: Option<Microphone>,
@@ -265,10 +269,20 @@ pub struct Core {
     /// The watcher of Claude runs: only once somebody switched it on.
     watching: bool,
     pub settings: Settings,
-    /// Somebody uses the microphone, but it is no call yet. When a browser gets another title, it can become one.
+    /// What the own buttons do.
+    own: Vec<Own>,
+    /// Somebody uses the microphone, or a browser the camera, but it is no call yet. When a browser gets another title, it can become one.
     maybe: bool,
+    /// Looks for a call behind other tabs, what it found last, and whether there was a call already: what is left of one is no new one.
+    search: Option<Search>,
+    tab: Option<Tab>,
+    had: bool,
+    /// The person was told that Windows does not let us look into a browser.
+    refused: bool,
     /// The browser window that shows a page of Meet.
-    meet: Option<isize>,
+    meet: Option<(isize, Option<String>)>,
+    /// Looks whether the person is muted in the app of the call.
+    button: Option<Muted>,
     tell: Tell,
     pub test: bool,
     show: Show,
@@ -289,8 +303,11 @@ pub struct Core {
     motion: bool,
     /// Where the mouse is in the window, and whether its button is held.
     mouse: Option<[i32; 2]>,
+    /// How wide the piece over a title bar was that the mouse opened. All of it still belongs to the island then.
+    piece: i32,
     held: Option<Act>,
     press: Press,
+    tip: Option<Tip>,
     /// Something changed, so the rules have to be asked, and it has to be drawn again.
     stale: bool,
     /// When a number in it changes by itself, in ms().
@@ -320,6 +337,7 @@ impl Core {
 
     pub fn show_claude(&mut self) {
         (self.now.waiting, self.now.week) = if self.settings.claude { self.claude } else { (false, None) };
+        self.now.team.take_if(|_| !self.settings.claude);
         self.stale = true;
     }
 
@@ -330,7 +348,7 @@ impl Core {
         let cross = matches!(news, News::Finished(_) | News::Asks(_));
         let long = match news {
             News::TimeUp => TIME_UP,
-            News::Finished(_) => 5000,
+            News::Finished(_) | News::Own(..) => 5000,
             News::Asks(_) => 8000,
             _ => NEWS,
         };
@@ -371,13 +389,16 @@ impl Core {
         if !(s.on && s.meeting) {
             n.meetings.clear();
         }
+        if !(s.on && s.call) {
+            self.times = Times::default();
+        }
         n.battery_first = s.clock_battery;
         if !s.claude && matches!(n.news, Some(News::Finished(_) | News::Asks(_))) {
             n.news = None;
             self.show.close();
         }
         n.copying = self.watch.copying.as_mut().and_then(|c| c.look());
-        self.show.off = !settings.on;
+        (self.show.off, self.show.details) = (!settings.on, settings.details);
         if !settings.on {
             (self.microphone, self.deaf) = (None, None); // nothing is left that could show it
         }
@@ -387,30 +408,109 @@ impl Core {
             crate::claude::watch(self.tell.clone());
         }
         self.settings = settings;
+        self.own_buttons();
         self.show_claude();
         self.uses();
     }
 
+    /// A list that is not ours: no buttons. One that another program holds just now: the buttons stay, until it can be read.
+    fn own_buttons(&mut self) {
+        let Some(dir) = drift_common::data_dir() else { return };
+        let own = own::saved(&dir);
+        if own == Err(own::Lost::Busy) {
+            let tell = self.tell.clone();
+            std::thread::spawn(move || {
+                while own::saved(&dir) == Err(own::Lost::Busy) {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+                tell.tell(|core| core.own_buttons())
+            });
+            return;
+        }
+        self.own = own.unwrap_or_default();
+        self.now.own = own::tiles(&dir, &self.own);
+        self.stale = true;
+    }
+
     /// Who uses the microphone and the camera now, and whether it is a call.
     fn uses(&mut self) {
-        let (uses, call) = self.watch.uses.as_ref().map(|u| u.read(self.settings.call, self.now.call.as_ref())).unwrap_or_default();
-        self.maybe = self.settings.call && uses.microphone.is_some() && call.is_none();
+        let (tab, time) = (self.tab.take(), drift_common::now());
+        if let Some(call) = &self.now.call {
+            self.times.still(call, time);
+        }
+        let (uses, call, browsers) = self.watch.uses.as_ref().map(|u| u.read(self.settings.call, self.now.call.as_ref(), tab.as_ref())).unwrap_or_default();
+        self.maybe = self.settings.call && (uses.microphone.is_some() || !browsers.is_empty()) && call.is_none();
         // Who is muted in Meet uses no microphone. Then the page in front of the browser says it.
         self.meet = if self.test || !self.settings.call { None } else { meet() };
-        let call = call.or_else(|| Some(Call { app: "Google Meet".into(), since: drift_common::now(), window: self.meet?, ..Call::default() }));
+        let left = self.now.call.as_ref().is_some_and(|c| c.left("Google Meet"));
+        let page = || self.meet.clone().filter(|_| !left);
+        let call = call.or_else(|| page().map(|(window, room)| Call { app: "Google Meet".into(), since: time, window, room, ..Call::default() }));
+        // An app can let go of the microphone while the person is muted in it. As long as its buttons are there, the call is too.
+        let held = call.is_none() && self.settings.call && self.watch.uses.is_some();
+        let mut call = call.or_else(|| self.now.call.clone().filter(|c| held && c.over == 0 && c.seen).map(|c| Call { used: false, speaks: false, ..c }));
+        if let Some(call) = &mut call {
+            self.times.of(call, time);
+        }
         self.now.uses = if self.settings.privacy { uses } else { Uses::default() };
+        let speaks = |call: &Option<Call>| call.as_ref().is_some_and(|c| c.speaks);
+        let spoke = speaks(&self.now.call);
         match (call, &mut self.now.call) {
-            // The same call goes on, also when it took another microphone.
-            (Some(new), Some(old)) if new.app == old.app || new.by == old.by => *old = Call { since: old.since, ..new },
-            (Some(new), old) => *old = Some(new),
-            (None, Some(old)) if old.over == 0 => old.over = drift_common::now(),
+            (Some(new), Some(old)) if new.app == old.app || new.by == old.by => old.follow(new),
+            (Some(new), old) => {
+                let hidden = !self.test && in_browser(&new) && !in_sight(HWND(new.window as _));
+                *old = Some(Call { blind: new.blind || hidden, ..new });
+            }
+            (None, Some(old)) if old.over == 0 => old.over = time,
             _ => {}
+        }
+        let freed = spoke && !speaks(&self.now.call);
+        let call = self.now.call.as_ref().is_some_and(|c| c.over == 0);
+        self.had |= call;
+        let wanted = self.settings.on && self.settings.call && !self.test && !call && !browsers.is_empty();
+        self.search = wanted.then(|| self.search.take().filter(|s| s.is_of(&browsers)).unwrap_or_else(|| Search::new(browsers, !self.had, self.tell.clone())));
+        self.button = match &self.now.call {
+            Some(c) if c.over == 0 && self.settings.on && !self.test => self.button.take().filter(|b| b.is_of(c)).or_else(|| Muted::new(c, self.tell.clone())),
+            _ => None,
+        };
+        if let (Some(button), Some(call)) = (&self.button, &self.now.call) {
+            button.uses(call.used);
+        }
+        if let Some(button) = self.button.as_ref().filter(|_| held || freed) {
+            button.again(); // it may be the end of the call, or the person muted and goes to another window next
         }
         self.stale = true;
     }
 
+    /// A call was found behind other tabs.
+    pub fn behind(&mut self, tab: Tab) {
+        self.tab = Some(tab);
+        self.uses();
+    }
+
+    /// Windows does not let us look into this browser, because it has more rights. Said once.
+    pub fn refused(&mut self, browser: Option<String>) {
+        if let (Some(name), false) = (browser, std::mem::replace(&mut self.refused, true)) {
+            self.news(News::Own(name, "Restart it without admin rights to show calls", true));
+        }
+    }
+
+    /// What a look at the buttons of the call found. Where it is not clear, the last one counts.
+    pub fn seen(&mut self, app: &str, seen: Option<Seen>, doubt: bool) {
+        let Some(call) = self.now.call.as_mut().filter(|c| c.app == app) else { return };
+        self.times.still(call, drift_common::now()); // while it was still sure
+        let was = call.seen;
+        self.stale |= call.looked(seen);
+        call.doubt = doubt;
+        if was && !call.seen {
+            self.uses();
+        }
+    }
+
     /// Another page or window is in front.
     fn page(&mut self) {
+        if let Some(search) = &self.search {
+            search.again();
+        }
         if self.maybe || self.settings.call && !self.test && self.watch.uses.is_some() && meet() != self.meet {
             self.uses();
         }
@@ -452,14 +552,25 @@ impl Core {
                     player.press(act);
                 }
             }
-            (Act::App, _) => {
-                if let Some(call) = &self.now.call {
-                    front(HWND(call.window as _));
+            (Act::App | Act::There, _) => {
+                if let Some(call) = self.now.call.clone() {
+                    let test = self.test;
+                    std::thread::spawn(move || {
+                        let window = if test { None } else { choose_call_tab(&call) };
+                        front(HWND(window.unwrap_or(call.window) as _));
+                    });
                 }
             }
             (Act::Tools, _) => {
                 self.show.click();
                 self.ask_deaf();
+            }
+            (Act::Chart, _) => self.show.chart(),
+            (Act::Own(n), _) => {
+                if let Some(own) = self.own.get(n as usize).filter(|_| !self.test) {
+                    own::press(own.clone(), self.tell.clone());
+                }
+                self.show.leave();
             }
             (Act::Go, _) => {
                 if let Some(music) = self.now.music.as_ref().filter(|_| !self.test) {
@@ -507,14 +618,33 @@ impl Core {
         let (_, [left, top]) = self.stage.hit(self.seconds(), x as f32, y as f32);
         let (x, y) = (x - left as i32, y - top as i32);
         let on = |[bx, by, w, h]: [i32; 4]| x >= bx && x < bx + w && y >= by && y < by + h;
-        let buttons = matches!(self.form, Form::Large(_) | Form::News | Form::Tools).then(|| &self.stage.face().buttons)?;
+        let buttons = matches!(self.form, Form::Large(_) | Form::News | Form::Tools | Form::Chart).then(|| &self.stage.face().buttons)?;
         buttons.iter().find(|b| on(b.area)).map(|b| b.act)
+    }
+
+    /// An opened card has signs instead of words. What they mean stands in a small label of Windows when the mouse rests on them.
+    fn label(&mut self) {
+        let over = self.mouse.filter(|_| matches!(self.form, Form::Large(_)) && self.held.is_none()).map(|[x, y]| {
+            let (_, [left, top]) = self.stage.hit(self.seconds(), x as f32, y as f32);
+            let (f, [left, top]) = (self.stage.face(), [left as i32, top as i32]);
+            let on = |[bx, by, w, h]: [i32; 4]| (bx..bx + w).contains(&(x - left)) && (by..by + h).contains(&(y - top));
+            let button = f.buttons.iter().find(|b| on(b.area));
+            let (words, [x, y, w, h]) = button.map_or((&f.says, [0, 0, f.picture.w, f.picture.h]), |b| (&b.name, b.area));
+            (words.clone(), RECT { left: left + x, top: top + y, right: left + x + w, bottom: top + y + h })
+        });
+        if self.tip.is_none() && over.is_some() {
+            self.tip = Tip::new(self.window, self.artist.px(300.0)).ok();
+        }
+        if let Some(tip) = &mut self.tip {
+            tip.say(over.unwrap_or_default());
+        }
     }
 
     fn on(&self, [x, y]: [i32; 2]) -> On {
         let (on, [left, top]) = self.stage.hit(self.seconds(), x as f32, y as f32);
         // The way from the edge of the screen to the pill belongs to it, and so does the edge above the tiny piece.
         let above = self.show.catches() && (y as f32) < top && x as f32 >= left && (x as f32) < self.stage.w as f32 - left;
+        let above = above || (self.show.catches() && y < self.artist.px(BRIEF) && (x - self.stage.w / 2).abs() < self.piece / 2);
         let edge = matches!(self.form, Form::Tiny(_) | Form::Line) && y == 0 && (x - self.stage.w / 2).abs() < self.artist.px(EDGE);
         if on == On::Nothing && (above || edge) { On::Main } else { on }
     }
@@ -527,6 +657,8 @@ impl Core {
                     let _ = unsafe { TrackMouseEvent(&mut track) };
                 }
                 self.mouse = Some(at);
+                let ms = self.ms();
+                self.show.moved(ms, at);
             }
             Heard::Left => (self.mouse, self.held) = (None, None),
             Heard::Down => match self.mouse.and_then(|at| self.button(at)) {
@@ -567,6 +699,7 @@ impl Core {
                         self.form = Form::Away;
                     }
                     self.place = place;
+                    self.artist.screen = self.place.size();
                     self.frame = None;
                 }
                 self.look = Some(self.ms());
@@ -600,6 +733,7 @@ impl Core {
     fn update(&mut self) {
         let (ms, seconds) = (self.ms(), self.seconds());
         self.now.time = drift_common::now();
+        self.times.forget(self.now.call.as_ref(), self.now.time);
         if self.now.call.as_ref().is_none_or(|c| c.over > 0 && c.over + HANGS <= self.now.time) {
             // After a call nobody has to remember that it was turned off for it. Muted before or without one, it stays off.
             if ended(&mut self.now.call, &mut self.for_call) {
@@ -634,13 +768,21 @@ impl Core {
         let on = self.mouse.map_or(On::Nothing, |at| self.on(at));
         self.show.mouse(ms, on);
         let press = self.mouse.and_then(|at| self.button(at)).map(|act| (act, self.held == Some(act)));
+        self.show.waiting = self.now.waiting;
         let form = self.show.step(ms, &running, self.below);
+        let looks = matches!(form, Form::Tools | Form::Chart) && self.settings.claude && !self.test;
+        if looks != self.looks.is_some() {
+            self.looks = looks.then(|| claude::look(self.tell.clone()));
+        }
         // During a game nothing shows, but Windows has to tell when the game is over, so that the line comes back.
         let listen = self.settings.on || form != Form::Away || !running.is_empty() || self.maybe;
         if listen != self.hooks.is_some() {
             self.hooks = listen.then(|| Hooks::new(Some(on_window)));
         }
         if form == self.form && press == self.press && !self.stale {
+            if !self.moves {
+                self.label();
+            }
             return;
         }
         // The line is there all day. Whatever came on top of it in the meantime goes below again when it changes.
@@ -659,23 +801,44 @@ impl Core {
         }
         (self.press, self.stale) = (press, false);
         self.due = self.now.tick(form).map(|t| ms + t);
+        self.piece = match form {
+            Form::Brief(..) => main.as_ref().map_or(0, |f| f.picture.w),
+            Form::Tiny(_) | Form::Line | Form::Away => 0,
+            _ => self.piece,
+        };
         let second = match form {
             Form::Small(_, Some(t)) => Some(self.artist.beside(t, &self.now)),
             _ => None,
         };
+        if form == Form::Chart {
+            self.room(main.as_ref());
+        }
         // A game has the screen for itself at once.
         self.stage.show(seconds, form, main, second, self.motion && self.below != Below::Full);
         self.form = form;
         self.moves = true;
     }
 
+    /// The chart needs a larger window than everything else. Its middle stays where it is.
+    fn room(&mut self, face: Option<&Face>) {
+        let before = self.stage.w;
+        if self.stage.room(face) {
+            self.frame = None;
+            self.mouse.iter_mut().for_each(|[x, _]| *x += (self.stage.w - before) / 2);
+        }
+    }
+
     /// Shows one frame while it moves.
     fn draw(&mut self) -> Result<()> {
+        if self.form != Form::Chart && self.stage.rests(self.seconds()) {
+            self.room(None);
+        }
         let (time, [w, h], frame) = (self.seconds(), [self.stage.w, self.stage.h], self.frame.take());
         let rests = self.stage.rests(time);
         self.moves = !rests;
         if rests {
             self.said();
+            self.label();
         }
         if rests && self.form == Form::Away {
             self.still();
@@ -722,7 +885,7 @@ impl Core {
         let (_, [left, top]) = self.stage.hit(self.seconds(), 0.0, 0.0);
         let [x, y] = [(self.place.area[0] + self.place.area[2] - self.stage.w) / 2 + left as i32, self.place.area[1] + top as i32];
         let f = self.stage.face();
-        let large = matches!(self.form, Form::Large(_) | Form::Tools);
+        let large = matches!(self.form, Form::Large(_) | Form::Tools | Form::Chart);
         let said = (self.form != Form::Away).then(|| Said {
             tell: self.tell.clone(),
             window: self.window.0 as isize,
@@ -744,16 +907,18 @@ impl Core {
     /// Nearly clear pixels, which nobody sees, but the mouse is caught by them.
     fn catch(&self, time: f64, p: &mut Picture) {
         let (_, [left, top]) = self.stage.hit(time, 0.0, 0.0);
-        let (high, from) = match self.form {
-            Form::Tiny(_) | Form::Line => (1, p.w / 2 - self.artist.px(EDGE)),
-            _ if self.show.catches() => (top as i32, left as i32),
+        let areas = match self.form {
+            Form::Tiny(_) | Form::Line => [(1, p.w / 2 - self.artist.px(EDGE)), (0, 0)],
+            _ if self.show.catches() => [(top as i32, left as i32), (self.artist.px(BRIEF), (p.w - self.piece) / 2)],
             _ => return,
         };
-        for y in 0..high.min(p.h) {
-            for x in from.max(0)..(p.w - from).min(p.w) {
-                let c = &mut p.px[(y * p.w + x) as usize];
-                if *c == 0 {
-                    *c = 0x0100_0000;
+        for (high, from) in areas {
+            for y in 0..high.min(p.h) {
+                for x in from.max(0)..(p.w - from).min(p.w) {
+                    let c = &mut p.px[(y * p.w + x) as usize];
+                    if *c == 0 {
+                        *c = 0x0100_0000;
+                    }
                 }
             }
         }
@@ -763,12 +928,63 @@ impl Core {
     fn sleep(&self) -> Option<u64> {
         let ms = self.ms();
         let show = self.show.next(ms).into_iter().chain(self.look).chain(self.due).map(|t| t.saturating_sub(ms));
-        show.chain(self.now.next().map(|t| t.saturating_sub(drift_common::now()))).min()
+        let time = drift_common::now();
+        show.chain(self.now.next().into_iter().chain(self.times.next(self.now.time)).map(|t| t.saturating_sub(time))).min()
     }
 }
 
 /// The touch zone at the edge of the screen, to both sides from its middle.
 const EDGE: f32 = 48.0;
+
+/// The label of Windows. It belongs to the window of the island and goes with it.
+struct Tip {
+    label: HWND,
+    window: HWND,
+    now: (String, RECT),
+}
+
+impl Tip {
+    fn new(window: HWND, wide: i32) -> Result<Tip> {
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES }).ok()?;
+            let style = WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX);
+            let label = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, PCWSTR::null(), style, 0, 0, 0, 0, Some(window), None, None, None)?;
+            let tip = Tip { label, window, now: Default::default() };
+            tip.send(TTM_ADDTOOLW, "");
+            SendMessageW(label, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(wide as isize)));
+            Ok(tip)
+        }
+    }
+
+    /// Another place makes Windows wait again until the mouse rests.
+    fn say(&mut self, (words, area): (String, RECT)) {
+        if self.now.0 == words && self.now.1 == area {
+            return;
+        }
+        let moved = self.now.1 != area;
+        self.now = (words, area);
+        if moved {
+            unsafe { SendMessageW(self.label, TTM_POP, None, None) };
+            self.send(TTM_NEWTOOLRECTW, "");
+        }
+        self.send(TTM_UPDATETIPTEXTW, &self.now.0);
+    }
+
+    fn send(&self, message: u32, words: &str) {
+        let mut words: Vec<u16> = words.encode_utf16().chain([0]).collect();
+        let tool = TTTOOLINFOW {
+            // Without its last field the older controls of Windows know it too.
+            cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+            uFlags: TTF_SUBCLASS,
+            hwnd: self.window,
+            uId: 1,
+            rect: self.now.1,
+            lpszText: PWSTR(words.as_mut_ptr()),
+            ..Default::default()
+        };
+        unsafe { SendMessageW(self.label, message, None, Some(LPARAM(&raw const tool as isize))) };
+    }
+}
 
 fn window(test: bool) -> Result<HWND> {
     unsafe {
@@ -800,23 +1016,31 @@ pub fn run(settings: Settings, test: bool, all: Sender<Change>, changes: Receive
     let tell = Tell { all, window: window.0 as isize };
     let mut core = Core {
         now: Now::default(),
+        times: Times::default(),
         watch: Watch::default(),
         claude: (false, None),
+        looks: None,
         battery: Battery::default(),
         microphone: None,
         deaf: None,
         for_call: false,
         watching: false,
         settings: Settings::default(),
+        own: vec![],
         maybe: false,
+        search: None,
+        tab: None,
+        had: false,
+        refused: false,
         meet: None,
+        button: None,
         tell: tell.clone(),
         test,
         show: Show::default(),
         window,
         start: Instant::now(),
-        place,
         artist,
+        place,
         stage: Stage::new(place.scale),
         form: Form::Away,
         below: Below::Free,
@@ -825,9 +1049,10 @@ pub fn run(settings: Settings, test: bool, all: Sender<Change>, changes: Receive
         look: None,
         later: None,
         motion: false,
-        mouse: None,
+        mouse: None, piece: 0,
         held: None,
         press: None,
+        tip: None,
         stale: false,
         due: None,
         moves: false,
@@ -838,6 +1063,7 @@ pub fn run(settings: Settings, test: bool, all: Sender<Change>, changes: Receive
         failed: 0,
         over: false,
     };
+    core.artist.screen = core.place.size();
     let _ = ready.send(Ok(tell));
     let mut beat = Beat::default();
     tidy();
@@ -878,6 +1104,9 @@ pub fn run(settings: Settings, test: bool, all: Sender<Change>, changes: Receive
         let woke = unsafe { MsgWaitForMultipleObjectsEx(events.as_ref().map(|e| &e[..]), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         if events.is_some_and(|e| woke.0 < e.len() as u32) {
             core.uses();
+            if let Some(search) = &core.search {
+                search.again();
+            }
         }
     }
     drop(core);
@@ -917,6 +1146,46 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn over_a_title_bar_a_click_beside_the_piece_goes_to_the_window_below() {
+        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+        island.invent("bar");
+        island.timer(252);
+        std::thread::sleep(Duration::from_secs(1));
+        // Windows gives a click to the island where its picture is not wholly clear.
+        let (form, beside, caught, wide, piece) = ask(&island, |core| {
+            let (time, mut p) = (core.seconds(), Picture::new(core.stage.w, core.stage.h));
+            core.stage.draw(time, 0.0, true, &mut p);
+            core.catch(time, &mut p);
+            let caught: Vec<i32> = (0..p.h).map(|y| (0..p.w).filter(|x| p.px[(y * p.w + x) as usize] != 0).count() as i32).collect();
+            let left = core.stage.hit(time, 0.0, 0.0).1[0] as i32;
+            (core.form, core.on([left - core.artist.px(20.0), 0]), caught, core.stage.w - 2 * left + core.artist.px(30.0), core.artist.px(BRIEF))
+        });
+        assert!(matches!(form, Form::Brief(..)) && beside == On::Nothing, "{form:?} {beside:?}");
+        assert!(caught[0] > 0 && caught.iter().all(|n| *n <= wide), "{caught:?} {wide}");
+        assert!(caught[piece as usize + 3..].iter().all(|n| *n == 0), "nor below it: {caught:?}");
+        // A pill can be narrower than the piece it came from. The mouse at the end of the piece must not lose it, or it opens again and again.
+        ask(&island, |core| {
+            core.now.timer = None;
+            (core.claude, core.now.waiting) = ((true, None), true);
+            core.now.uses.microphone = Some("Camera".into());
+            core.stale = true;
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        ask(&island, |core| {
+            let left = core.stage.hit(core.seconds(), 0.0, 0.0).1[0] as i32;
+            core.mouse = Some([core.stage.w - left - 2, 2]);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let mut seen = vec![];
+        for _ in 0..40 {
+            seen.push(ask(&island, |core| core.form));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(seen.iter().all(|f| matches!(f, Form::Small(..) | Form::Large(_))), "{seen:?}");
+    }
+
+    #[test]
+    #[ignore]
     fn while_nothing_can_be_shown_it_tries_less_and_less_often() {
         let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
         island.invent("free"); // whatever the person has open
@@ -929,6 +1198,32 @@ mod tests {
         let end = Instant::now();
         drop(island);
         assert!(end.elapsed() < Duration::from_secs(1), "it does not wait for the next try when it has to end");
+    }
+
+    #[test]
+    #[ignore]
+    fn the_window_grows_for_the_chart_and_goes_back() {
+        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+        island.invent("free");
+        island.invent("team");
+        std::thread::sleep(Duration::from_millis(300));
+        let before = ask(&island, |core| [core.stage.w, core.stage.h]);
+        ask(&island, |core| {
+            let ms = core.ms();
+            core.show.mouse(ms, On::Main);
+            core.show.click();
+            core.act(Act::Chart);
+        });
+        let (mut largest, mut shown, start) = ([0; 2], false, Instant::now());
+        while start.elapsed() < Duration::from_secs(3) {
+            let (size, chart, failed) = ask(&island, |core| ([core.stage.w, core.stage.h], core.form == Form::Chart, core.failed));
+            assert_eq!(failed, 0);
+            shown |= chart;
+            largest = [0, 1].map(|i| largest[i].max(size[i]));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(shown && largest[0] > before[0], "{before:?} {largest:?}");
+        assert_eq!(ask(&island, |core| ([core.stage.w, core.stage.h], core.form == Form::Chart)), (before, false), "the mouse is not on it, so it closes");
     }
 
     #[test]
@@ -957,7 +1252,7 @@ mod call_tests {
 
     #[test]
     fn only_a_microphone_turned_off_during_the_call_comes_back_at_its_end() {
-        let call = |over| Some(Call { app: "a".into(), by: "a".into(), since: 1, muted: false, over, window: 0 });
+        let call = |over| Some(Call { app: "a".into(), by: "a".into(), since: 1, over, ..Call::default() });
         assert!(running(&call(0)) && !running(&call(5)) && !running(&None));
         let (mut now, mut for_call) = (call(5), false);
         assert!(!ended(&mut now, &mut for_call) && now.is_none(), "muted before the call: stays off");

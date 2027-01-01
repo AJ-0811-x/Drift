@@ -12,6 +12,8 @@ pub const GREY: u32 = 0xffa1_a1a6;
 pub const GREEN: u32 = 0xff30_d158;
 pub const ORANGE: u32 = 0xffff_9f0a;
 pub const RED: u32 = 0xffff_453a;
+/// The red of the line while nobody can see whether the person is still muted.
+pub const DIM: u32 = 0xff8c_3029;
 pub const BLUE: u32 = 0xff40_9cff;
 pub const PURPLE: u32 = 0xffbf_5af2;
 

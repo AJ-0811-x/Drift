@@ -35,6 +35,11 @@ impl Place {
         }
     }
 
+    /// How large the screen is at 100 %.
+    pub fn size(&self) -> [f32; 2] {
+        [self.area[2] - self.area[0], self.area[3] - self.area[1]].map(|v| v as f32 / self.scale)
+    }
+
     /// What the island would cover. The windows are asked from the front to the back until one is below it.
     pub fn below(&self) -> Below {
         struct Look<'a>(&'a Place, Below);
