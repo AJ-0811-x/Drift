@@ -1,0 +1,14 @@
+[package]
+name = "drift-island"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The Dynamic Island of Drift Taskbar"
+
+[dependencies]
+drift-common.workspace = true
+drift-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+windows-numerics.workspace = true

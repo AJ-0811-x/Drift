@@ -1,0 +1,61 @@
+Drift Taskbar: how to put Windows back by hand
+==============================================
+
+Try this first
+--------------
+1. Press Windows key + R.
+2. Paste this line, quotes included, and press Enter:
+
+   "%LOCALAPPDATA%\Drift Taskbar\drift-taskbar.exe" --undo
+
+It closes Drift Taskbar, shows the normal Windows taskbar, gives your own
+settings for hiding and flashing back, and removes the startup entry.
+Your pinned apps and other choices stay. It works without showing a window,
+and it can take up to a minute.
+
+
+If that does not work
+---------------------
+
+The taskbar is gone, cut or has gaps
+   Press Ctrl + Shift + Esc to open Task Manager. End "Drift Taskbar" if it is
+   there. Then right-click "Windows Explorer" and choose "Restart".
+   Or sign out of Windows and in again.
+
+The taskbar keeps hiding
+   Press the Windows key: the taskbar shows while Start is open.
+   Open Settings > Personalization > Taskbar > Taskbar behaviors and switch
+   "Automatically hide the taskbar" off.
+
+Apps do not flash on the taskbar any more when they want attention
+   On the same page, switch "Show flashing on taskbar apps" on.
+
+It still starts with the computer
+   Open Settings > Apps > Startup and switch "Drift Taskbar" off.
+
+You want your choices and pinned apps gone
+   Press Windows key + R, paste %LOCALAPPDATA%\app.drift.wallpaper and press
+   Enter. Quit Drift Taskbar first, then delete taskbar.json, dock.json,
+   island.json, island-muted.json and both files called taskbar-changes.
+   Some of them may not be there. This cannot be undone.
+   The other files there belong to Drift, the wallpaper app.
+
+
+Everything Drift Taskbar changes in Windows
+-------------------------------------------
+- The visible shape of the taskbar, only while it runs.
+- Windows' own setting "Automatically hide the taskbar", only while it runs and
+  only if you switched it on. Together with it "Show flashing on taskbar apps"
+  is off, or every app that wants attention would bring the taskbar back.
+- With Glass, the taskbar is hidden on every screen and "Automatically hide the
+  taskbar" is on, only while it runs.
+- One startup entry named "Drift Taskbar", only if you switched it on.
+- Your microphones are muted when you press the mute button of the island. If
+  one stays muted: Settings > System > Sound, choose the microphone, and turn
+  it on there.
+- The links of calendars you added are kept in Credential Manager (Control
+  Panel), under Windows Credentials, with Drift Taskbar in their name.
+
+It needs no administrator rights, installs no driver or service, and disables
+nothing else. The originals it saves are in taskbar-changes.json, in the folder
+%LOCALAPPDATA%\app.drift.wallpaper

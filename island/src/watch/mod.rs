@@ -1,0 +1,66 @@
+//! The sources: what Windows tells about music, sound, battery and so on. None of them asks again and again, Windows calls them.
+mod apps;
+mod battery;
+mod bluetooth;
+mod calendar;
+mod copying;
+mod music;
+mod sound;
+mod uses;
+
+use crate::{window::Tell, Settings};
+pub use battery::Battery;
+pub use calendar::{add_calendar, calendars, remove_calendar};
+pub use sound::{deaf, tidy, Ears, Microphone};
+pub use uses::{meet, windows};
+
+/// Everything that listens now. What is dropped stops listening.
+#[derive(Default)]
+pub struct Watch {
+    pub music: Option<music::Player>,
+    volume: Option<sound::Volume>,
+    pub uses: Option<uses::Privacy>,
+    bluetooth: Option<bluetooth::Bluetooth>,
+    pub copying: Option<copying::Copies>,
+    calendar: Option<calendar::Calendar>,
+}
+
+impl Watch {
+    #[cfg(test)]
+    pub fn started(&self) -> [bool; 4] {
+        [self.volume.is_some(), self.uses.is_some(), self.copying.is_some(), self.bluetooth.is_some()]
+    }
+
+    /// Starts what the person wants to see, and stops the rest. What cannot start on this computer is left out.
+    pub fn set(&mut self, want: &Settings, tell: &Tell, test: bool) {
+        fn keep<T>(slot: &mut Option<T>, want: bool, start: impl FnOnce() -> Option<T>) {
+            match (want, slot.is_some()) {
+                (true, false) => *slot = start(),
+                (false, _) => *slot = None,
+                _ => {}
+            }
+        }
+        let on = want.on;
+        keep(&mut self.music, on && want.music, || Some(music::Player::new(tell.clone())));
+        // It also hears of a microphone that comes while they are off, so it runs whenever the island does.
+        keep(&mut self.volume, on, || sound::Volume::new(tell.clone()).ok());
+        keep(&mut self.uses, on && (want.privacy || want.call), || uses::Privacy::new(test).ok());
+        keep(&mut self.calendar, on && want.meeting, || Some(calendar::Calendar::new(tell.clone())));
+        calendar::changed(); // the window of the settings is another program: it may have added or removed one
+        keep(&mut self.copying, on && want.copying, || Some(copying::Copies::new(tell.clone(), test)));
+        keep(&mut self.bluetooth, on && want.bluetooth, || bluetooth::Bluetooth::new(tell.clone()).ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_microphone_is_heard_also_with_volume_and_calls_off() {
+        let off = Settings { volume: false, call: false, privacy: false, music: false, meeting: false, copying: false, bluetooth: false, ..Settings::default() };
+        let mut watch = Watch::default();
+        watch.set(&off, &Tell::new(std::sync::mpsc::channel().0, 0), true);
+        assert!(watch.started()[0]);
+    }
+}

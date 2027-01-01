@@ -1,0 +1,7 @@
+target/
+design/out/
+profile/
+drift/installer/out/
+dock/installer/out/
+team.json
+*.exe

@@ -1,0 +1,32 @@
+[package]
+name = "drift"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Live and still wallpapers for Windows"
+
+[dependencies]
+drift-common.workspace = true
+drift-kit.workspace = true
+drift-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+windows-numerics.workspace = true
+# The system's own TLS keeps the program small.
+ureq = { version = "3", default-features = false, features = ["json", "gzip", "native-tls-no-default"] }
+keyring = { version = "3", features = ["windows-native"] }
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
+  "Win32_System_Power",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
+
+[build-dependencies]
+tauri-winres = "0.3"

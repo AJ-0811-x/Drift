@@ -1,0 +1,10 @@
+[package]
+name = "drift-engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Plays the wallpapers behind the desktop icons"
+
+[dependencies]
+windows.workspace = true
+windows-numerics.workspace = true

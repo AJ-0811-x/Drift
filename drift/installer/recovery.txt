@@ -1,0 +1,54 @@
+Drift: how to put Windows back by hand
+======================================
+
+Try this first
+--------------
+1. Press Windows key + R.
+2. Paste this line, quotes included, and press Enter:
+
+   "%LOCALAPPDATA%\Drift\drift-wallpaper.exe" --undo
+
+It closes Drift and removes its startup entry. Your normal wallpaper is back.
+Your wallpapers, library and keys stay. It works without showing a window.
+If you installed Drift in another folder, use that folder instead.
+
+
+If that does not work
+---------------------
+
+The wallpaper of Drift does not go away
+   Press Ctrl + Shift + Esc to open Task Manager. Find "Drift" and choose
+   "End task". Your normal wallpaper was never changed.
+
+Drift still starts with the computer
+   Open Settings > Apps > Startup and switch "Drift" off.
+
+You want the saved keys gone
+   Open Control Panel > Credential Manager > Windows Credentials.
+   Remove the entries with "Drift" in their name.
+
+You want your wallpapers and your library gone
+   Quit Drift. Press Windows key + R, paste %LOCALAPPDATA%\app.drift.wallpaper
+   and press Enter. Delete the folders "videos", "pictures", "stills" and
+   "thumbs", and the files that start with "library" and "found".
+   This cannot be undone. The other files belong to Drift Taskbar, if you
+   use it.
+
+You want an older Drift back
+   Remove this version first, in Settings > Apps. Your wallpapers stay. Then
+   install the older version. It finds the same wallpapers again.
+   If something is missing there: quit Drift and open the folder above.
+   Delete "library.json" and rename "library.before-1.0.json" to
+   "library.json". That is your library from before version 1.0.
+
+
+Everything Drift changes in Windows
+-----------------------------------
+- One startup entry named "Drift", only if you switched it on.
+- Your keys and the Google sign-in in Credential Manager, only if you added
+  them.
+
+It needs no administrator rights and installs no driver or service. It does not
+change your normal wallpaper: it draws its own one over it, only while it runs.
+How the startup entry was before is saved in the file changes.json, in the
+folder %LOCALAPPDATA%\app.drift.wallpaper
