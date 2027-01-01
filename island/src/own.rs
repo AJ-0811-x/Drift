@@ -169,8 +169,10 @@ fn whole(file: &str) -> bool {
         && !file.chars().skip(if drive { 2 } else { 0 }).any(|c| c.is_control() || "\"<>|?*:".contains(c))
 }
 
+/// Also of a file that is named only ".exe": Windows starts it, and Path::extension finds nothing.
 fn ending(file: &str) -> String {
-    Path::new(file).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+    let name = Path::new(file).file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    name.rsplit_once('.').map(|(_, ending)| ending.into()).unwrap_or_default()
 }
 
 /// Opening such a file starts what is in it. Windows has a list, and it misses some.
@@ -639,6 +641,10 @@ mod tests {
         let asks = |p: &str| What::Path(p.into()).asks();
         for fine in ["plan.pdf", "PLAN.PDF", "list.txt", "photo.jpeg", "song.mp3", "film.mp4", "table.xlsx", "all.zip", "no ending"] {
             assert!(!asks(&format!(r"C:\x\{fine}")), "{fine}");
+        }
+        for only in [".exe", ".LNK", ".cmd"] {
+            let what = What::Path(format!(r"C:\x\{only}"));
+            assert!(what.checked().is_err() || what.asks(), "{only}");
         }
         let all = "pyc pyo pyz pyzw jse wsh ws sh rb pl php lua mjs ts psd1 appinstaller xll xlam docm xlsm pptm library-ms search-ms theme themepack iso img vhd vhdx svg html mht rdp contact sln csproj ipynb wsb chm one never-heard-of";
         for other in all.split(' ') {

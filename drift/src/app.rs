@@ -1,5 +1,7 @@
 //! What the background program knows and does. Questions of the window come in through `ask`, and once a second `watch` looks at the screens.
 //! Everything outside of it (screens, engine, browser) comes in as a `World`, so that the tests can have one of their own.
+pub mod lock;
+
 use crate::{
     feeds::{Source, SLOTS},
     google::{self, Account, Client, Urls},
@@ -57,6 +59,7 @@ pub struct World {
     pub start: Box<dyn Fn(Box<dyn Fn(Event) + Send>) -> Res<Walls> + Send + Sync>,
     pub still: Box<dyn Fn(&Path, &Path, u32) -> Res<Facts> + Send + Sync>,
     pub ridgeline: Box<dyn Fn(&Path, u32, u32, f32) -> Res<()> + Send + Sync>,
+    pub lock: lock::Hand,
     /// Opens a page in the browser, or a file.
     pub open: Box<dyn Fn(&str) -> Res<()> + Send + Sync>,
     /// Ends the program, a moment later.
@@ -151,6 +154,10 @@ pub struct App {
     news: Condvar,
     small: Mutex<HashMap<String, Small>>,
     drawing: AtomicBool,
+    /// One change of the lock screen at a time. It takes seconds.
+    locking: Mutex<()>,
+    lock_busy: AtomicBool,
+    lock_problem: Mutex<Option<lock::Problem>>,
     links: Mutex<Vec<Arc<Link>>>,
     /// A window has gone.
     gone: Condvar,
@@ -200,13 +207,20 @@ pub fn log(dir: &Path, text: &str) {
     }
 }
 
+/// An id that Drift makes: one of its starts, and then a number. Only such files are its own.
+pub fn made_here(id: &str) -> bool {
+    ["commons", "pixabay", "pexels", "pexels-photo", "own", "file", "ridgeline"].iter().any(|start| {
+        let number = id.strip_prefix(start).and_then(|rest| rest.strip_prefix('-'));
+        number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
 /// Named by Drift itself: `<id>.part` or `<id>.<number>.part`. The folder can be a link to one where a browser puts its downloads.
 fn half_of_drift(file: &Path) -> bool {
     let name = file.file_name().unwrap_or_default().to_string_lossy().to_string();
-    let mine = |id: &str| ["commons-", "pixabay-", "pexels-", "own-", "file-", "ridgeline-"].iter().any(|start| id.starts_with(start));
     match name.split('.').collect::<Vec<_>>()[..] {
-        [id, "part"] => mine(id),
-        [id, number, "part"] => mine(id) && number.parse::<u32>().is_ok(),
+        [id, "part"] => made_here(id),
+        [id, number, "part"] => made_here(id) && number.parse::<u32>().is_ok(),
         _ => false,
     }
 }
@@ -257,6 +271,9 @@ impl App {
             news: Default::default(),
             small: Default::default(),
             drawing: Default::default(),
+            locking: Default::default(),
+            lock_busy: Default::default(),
+            lock_problem: Default::default(),
             links: Default::default(),
             gone: Default::default(),
             slow: Default::default(),
@@ -471,6 +488,8 @@ impl App {
             playing: !paused && !resting.contains(&s.key),
         };
         let autostart = self.changes.startup_on();
+        let lock = self.lock_view(&lib.lock);
+        let changes = [(autostart, "Drift starts with Windows"), (lock.changed, "the lock screen shows a picture from Drift")];
         View {
             version: env!("CARGO_PKG_VERSION").into(),
             cards: lib.all().filter(|i| i.valid()).map(|i| self.card(i, self.file(i).filter(|f| files.contains(f)))).collect(),
@@ -482,7 +501,8 @@ impl App {
             account: self.account.lock().unwrap().as_ref().map(|a| a.email.clone()),
             google_ready: self.client().is_some(),
             sync_error: self.sync_error.lock().unwrap().clone(),
-            changes: if autostart { vec!["Drift starts with Windows".into()] } else { vec![] },
+            changes: changes.iter().filter(|c| c.0).map(|c| c.1.into()).collect(),
+            lock,
             ridgeline: Some(self.light(half_hour())).filter(|f| f.exists()),
             history: lib.history,
             widgets: lib.widgets,
@@ -565,6 +585,9 @@ impl App {
                 self.show_state();
                 quick(done.map(|_| if on { "Drift now starts with Windows" } else { "Drift no longer starts with Windows" }.into()));
             }
+            Ask::LockScreen { on } => slow(Box::new(move |app| app.lock_screen(on))),
+            Ask::LockBack => slow(Box::new(|app| app.lock_back())),
+            Ask::LockSettings => slow(Box::new(|app| (app.world.open)("ms-settings:lockscreen").map(|_| String::new()))),
             Ask::Widgets { widgets } => quick(self.change(|lib| {
                 lib.widgets = widgets.tidy();
                 Ok("Saved".into())
@@ -1236,6 +1259,7 @@ impl App {
                 }
             }
             self.draw(look);
+            self.lock_follow(&here);
             if bin {
                 self.empty_bin(now());
             }
@@ -1299,6 +1323,7 @@ impl App {
     /// Undoes every change in Windows and ends Drift. Keys and library only go when the person wants that.
     fn remove_all(&self, keys: bool, library: bool) -> Res<String> {
         self.changes.undo(|_| true)?;
+        let more = self.lock_leave();
         if keys {
             forget_keys(&self.keys, &self.dir)?;
             self.sources.lock().unwrap().clear();
@@ -1306,7 +1331,7 @@ impl App {
         }
         self.wipe.store(library, SeqCst);
         (self.world.quit)();
-        Ok("Everything in Windows is back to how it was. Drift closes now.".into())
+        Ok(more.map_or("Everything in Windows is back to how it was. Drift closes now.".into(), |more| format!("Drift closes now. {more}")))
     }
 
     /// The last thing before the program ends. The window closes first, then the wallpaper, and then nobody holds a file any more.
@@ -1336,8 +1361,8 @@ impl App {
 pub fn wipe(dir: &Path, dock: bool) -> Res<()> {
     // A dock that still has something changed in Windows was not removed the normal way. Its files stay, above all the note of how it was before.
     let dock = dock || !changes::listed(&dir.join("taskbar-changes.json")).is_empty();
-    let mine = ["library.json", "library.tmp", "library.before-1.0.json", "library.before-1.0.part", "found.json", "found.tmp", "starting.json", "window.json", "drift.log", "drift.old.log"];
-    let docks = ["taskbar.json", "dock.json", "island.json", "taskbar.damaged.json", "dock.damaged.json", "island.damaged.json", "island-muted.json", "island-muted.tmp", "taskbar-window.json", "taskbar-changes.json", "taskbar-changes.bak", "taskbar-crash.txt"];
+    let mine = ["library.json", "library.tmp", "library.before-1.0.json", "library.before-1.0.part", "library.newest.json", "library.newest.part", "found.json", "found.tmp", "starting.json", "window.json", "drift.log", "drift.old.log"];
+    let docks = ["taskbar.json", "dock.json", "island.json", "taskbar.damaged.json", "dock.damaged.json", "island.damaged.json", "island-muted.json", "island-muted.tmp", "island-version.json", "island-version.tmp", "island-buttons.dat", "island-buttons.tmp", "island-buttons-damaged.dat", "widgets.json", "widgets.tmp", "widgets.damaged.json", "taskbar-window.json", "taskbar-changes.json", "taskbar-changes.bak", "taskbar-crash.txt"];
     let damaged = fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|f| {
         let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
         name.starts_with("library.damaged") && name.ends_with(".json")
@@ -1349,8 +1374,8 @@ pub fn wipe(dir: &Path, dock: bool) -> Res<()> {
             let _ = fs::remove_file(dir.join(name));
         }
     }
-    // The last two belong to Drifts before 1.0: small pictures, and what their web windows kept.
-    let folders = ["videos", "pictures", "stills", "thumbs", "EBWebView"].map(|n| dir.join(n));
+    // "thumbs" and "EBWebView" belong to Drifts before 1.0: small pictures, and what their web windows kept.
+    let folders: Vec<PathBuf> = ["videos", "pictures", "stills", "thumbs", "EBWebView"].iter().chain(["island-icons"].iter().filter(|_| !dock)).map(|n| dir.join(n)).collect();
     for _ in 0..20 {
         files.iter().for_each(|f| drop(fs::remove_file(f)));
         folders.iter().for_each(|f| drop(fs::remove_dir_all(f)));

@@ -1,15 +1,19 @@
 //! What the window of Drift Taskbar shows: the look of the taskbar, the island, and the rest. This file is only the page. link.rs opens it, reads what is
 //! true, and passes on what the person wants.
-use crate::settings::{missing, Word, PARTS};
-use drift_common::{changes::What, Wish, LOOKS, TRY_MINUTES};
+use crate::{
+    glass::size,
+    settings::{missing, Word, PARTS},
+};
+use drift_common::{changes::What, Parts, Wish, LOOKS, TRY_MINUTES};
 use drift_island::{
     own::{Own, What as Does},
-    Settings as Shows, Thing as Runs,
+    Reach, Settings as Shows, Source, Thing as Runs,
 };
 use drift_kit::*;
 use std::{sync::Arc, thread};
 
 pub mod buttons;
+mod messages;
 
 const SIDE: f32 = 200.0;
 const SLIM: f32 = 56.0;
@@ -54,6 +58,7 @@ fn switched_on(shows: &Shows, thing: Runs) -> bool {
         Runs::Copying => shows.copying,
         Runs::Music => shows.music,
         Runs::Privacy => shows.privacy,
+        Runs::Messages => shows.messages,
     }
 }
 
@@ -65,6 +70,7 @@ fn name(thing: Runs) -> &'static str {
         Runs::Copying => "Copying files",
         Runs::Music => "Music and videos",
         Runs::Privacy => "Microphone and camera",
+        Runs::Messages => "New messages",
     }
 }
 
@@ -85,6 +91,11 @@ pub struct Now {
     pub lost: Option<drift_island::own::Lost>,
     /// Where their icons are. None: no icons.
     pub dir: Option<std::path::PathBuf>,
+    /// The programs that send notifications, and whether Windows lets us read them. Only asked while messages are on.
+    pub senders: Option<Vec<Source>>,
+    pub reach: Reach,
+    /// The dock has too many apps for icons of the size that was chosen.
+    pub squeezed: bool,
 }
 
 /// What the person wants from the dock.
@@ -102,6 +113,8 @@ pub enum Tell {
     Buttons(Vec<Own>, Option<usize>),
     Try(Does),
     Steps,
+    /// Opens this page of the Windows settings.
+    Windows(&'static str),
     Quit,
 }
 
@@ -394,7 +407,7 @@ impl Window {
                 })
                 .key(*name)])
             });
-            all.push(group("On the dock", parts.collect()));
+            all.push(group("On the dock", [icon_size(now)].into_iter().chain(parts).collect()));
         } else {
             let wish = now.wish.clone();
             let hide = switch(wish.autohide, "Hide until you point at the edge", move |on| Msg::Want(Wish { autohide: on, ..wish.clone() })).key("hide");
@@ -488,7 +501,7 @@ impl Window {
             });
             line(name(*thing), "", up)
         });
-        let rest = [group("What it shows", things.collect()), self.own_list(now), group("Which goes first", first_of.collect()), group("Meetings", meetings), group("Timer", vec![line("Count down on the island", "", timer)])];
+        let rest = [group("What it shows", things.collect()), self.own_list(now), group("Messages", messages::lines(now)), group("Which goes first", first_of.collect()), group("Meetings", meetings), group("Timer", vec![line("Count down on the island", "", timer)])];
         vec![head("Island"), group("", vec![first]), column(rest).gap(24.0).disabled(!now.shows.on)]
     }
 
@@ -496,10 +509,13 @@ impl Window {
         let names: Vec<&str> = self.words.iter().filter(|w| now.changed.contains(&w.what)).map(|w| w.name.as_str()).collect();
         let changes = if names.is_empty() { "Nothing right now".into() } else { names.join(", ") };
         let how = if now.wish.look == "glass" { "the dock stays on. To come back here, open Drift Taskbar from the Start menu" } else { "Drift Taskbar keeps running. Its icon near the clock opens it again" };
+        let shows = now.shows.clone();
+        let versions = move |on| Msg::Tell(Tell::Shows(Shows { versions: on, ..shows.clone() }));
         vec![
             head("General"),
             group("", vec![
                 line("Start with Windows", "", [switch(now.startup, "Start with Windows", Msg::Startup).key("startup")]),
+                line("Tell me about new versions", concat!("You have ", env!("CARGO_PKG_VERSION"), ". The island asks GitHub once a day and installs nothing"), [switch(now.shows.versions, "Tell me about new versions", versions).key("versions")]).disabled(!now.shows.on),
                 line("Always animate", "Also while \"Animation effects\" are off in Windows", [switch(now.wish.motion, "Always animate", Msg::Moves).key("motion")]),
             ]),
             group("Windows", vec![
@@ -558,6 +574,15 @@ fn line(title: &str, more: &str, controls: impl IntoIterator<Item = Node<Msg>>) 
     row([column([text(title)].into_iter().chain(more)).wide()].into_iter().chain(controls)).gap(12.0).pads(16.0, 8.0).min_height(48.0)
 }
 
+/// A small and a large sign, and the slider between them.
+fn icon_size(now: &Now) -> Node<Msg> {
+    let (wish, at) = (now.wish.clone(), size::place(now.wish.parts.icon));
+    let change = move |to: f32| Msg::Want(Wish { parts: Parts { icon: size::at(to), ..wish.parts }, ..wish.clone() });
+    let sign = |size| Node::new(Kind::Icon { glyph: '\u{ECAA}', size, ink: Ink::Second });
+    let more = if now.squeezed { "Icons are smaller right now, so everything fits" } else { "" };
+    line("Icon size", more, [sign(12.0), slider(at, "Icon size", change).width(160.0).key("icon size"), sign(20.0)])
+}
+
 fn group(title: &str, lines: Vec<Node<Msg>>) -> Node<Msg> {
     let mut all = vec![];
     for line in lines {
@@ -594,7 +619,7 @@ mod tests {
     mod buttons;
 
     /// A window that is not there, for the page. It hears what the page tells itself later.
-    struct Nowhere(std::sync::mpsc::Sender<Msg>);
+    pub(super) struct Nowhere(std::sync::mpsc::Sender<Msg>);
     impl Win<Msg> for Nowhere {
         fn sender(&self) -> Sender<Msg> {
             let out = std::sync::Mutex::new(self.0.clone());
@@ -627,7 +652,7 @@ mod tests {
     }
 
     /// A page with a dock that does everything it is told, and remembers it. It says no to "rounded" and to calendars called "Other".
-    fn page(start: Now) -> (Window, Nowhere, Receiver<Msg>, Arc<std::sync::Mutex<Vec<Tell>>>) {
+    pub(super) fn page(start: Now) -> (Window, Nowhere, Receiver<Msg>, Arc<std::sync::Mutex<Vec<Tell>>>) {
         let ((out, heard), told) = (channel(), Arc::new(std::sync::Mutex::new(vec![])));
         let (truth, list) = (std::sync::Mutex::new(start.clone()), told.clone());
         let link = move |tell: Tell| {
@@ -651,7 +676,7 @@ mod tests {
     }
 
     /// Until the dock has answered everything.
-    fn settle(w: &mut Window, win: &mut Nowhere, heard: &Receiver<Msg>) {
+    pub(super) fn settle(w: &mut Window, win: &mut Nowhere, heard: &Receiver<Msg>) {
         while !w.asked.is_empty() {
             let msg = heard.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             w.update(msg, win);
@@ -672,6 +697,31 @@ mod tests {
         settle(&mut w, &mut win, &heard);
         assert_eq!(*told.lock().unwrap(), [Tell::Look(Wish::default().with("glass"), Some(10.0))]);
         assert_eq!(w.now.wish.look, "glass");
+    }
+
+    #[test]
+    fn the_icon_size_is_the_first_line_of_the_glass_dock_and_keeps_everything_else() {
+        fn find<'a>(n: &'a Node<Msg>, yes: &dyn Fn(&Node<Msg>) -> bool) -> Option<&'a Node<Msg>> {
+            if yes(n) { Some(n) } else { n.kids.iter().find_map(|k| find(k, yes)) }
+        }
+        let says = |w: &Window, text: &str| find(&w.view(880.0, 660.0).body, &|n| matches!(&n.kind, Kind::Text { text: t, .. } if t.contains(text))).is_some();
+        let (mut w, mut win, heard, told) = page(now("glass"));
+        w.now.wish.parts.clock = false;
+        let view = w.view(880.0, 660.0).body;
+        let Kind::Slider { at, change } = &find(&view, &|n| n.key == "icon size").expect("the slider").kind else { panic!("no slider") };
+        assert_eq!(*at, 0.5, "today's size is in the middle");
+        let msg = change(1.0);
+        let Msg::Want(wish) = &msg else { panic!("no wish") };
+        assert!(wish.parts.icon == 72 && !wish.parts.clock && wish.look == "glass");
+        assert!(!says(&w, "Icons are smaller"));
+        w.update(msg, &mut win);
+        settle(&mut w, &mut win, &heard);
+        assert_eq!(told.lock().unwrap().len(), 1, "no question, and told once");
+        w.now.squeezed = true;
+        assert!(says(&w, "Icons are smaller"));
+        for look in ["dock", "standard"] {
+            assert!(find(&page(now(look)).0.view(880.0, 660.0).body, &|n| n.key == "icon size").is_none(), "{look}");
+        }
     }
 
     #[test]
@@ -770,6 +820,12 @@ mod tests {
         assert!(!w.now.shows.details);
     }
 
+    fn messages_of(w: &mut Window, chosen: &[(&str, &str)], reach: Reach) {
+        let source = |(name, words): &(&str, &str)| Source { id: (*name).into(), name: (*name).into(), words: (*words).into() };
+        (w.at, w.now.reach, w.now.senders) = (At::Island, reach, Some([("Team", ""), ("Letters", ""), ("Browser", "")].iter().map(source).collect()));
+        (w.now.shows.messages, w.now.shows.sources) = (true, chosen.iter().map(source).collect());
+    }
+
     /// Pictures of every state, to look at: `design\out\dock\window`.
     #[test]
     fn every_state_can_be_drawn() {
@@ -777,8 +833,9 @@ mod tests {
         let out = root.join(r"design\out\dock\window");
         std::fs::create_dir_all(&out).unwrap();
         type Make = fn(&mut Window, &mut Nowhere);
-        let states: [(&str, &str, Make); 9] = [
+        let states: [(&str, &str, Make); 13] = [
             ("glass", "glass", |_, _| ()),
+            ("squeezed", "glass", |w, _| (w.now.squeezed, w.now.wish.parts.icon) = (true, 72)),
             ("dock", "dock", |w, _| w.now.until = Some("14:32".into())),
             ("question", "dock", |w, win| w.update(Msg::Want(Wish::default().with("glass")), win)),
             ("problem", "dock", |w, win| w.say("The dock could not start, so nothing changed. Restart the computer, then choose Glass again.".into(), win)),
@@ -787,6 +844,12 @@ mod tests {
             ("calendar", "glass", |w, _| (w.at, w.form) = (At::Island, Some(Form { link: "https://x".into(), ..Form::default() }))),
             ("wrong", "glass", |w, _| (w.at, w.form) = (At::Island, Some(Form { kind: 1, link: "https://x".into(), problem: "There is no calendar behind this link. Copy it again".into() }))),
             ("general", "glass", |w, _| w.at = At::General),
+            ("messages", "glass", |w, _| messages_of(w, &[("Team", "harbour, office"), ("Letters", "")], Reach::Open)),
+            ("messages-none", "glass", |w, _| messages_of(w, &[], Reach::Off)),
+            ("messages-worst", "glass", |w, _| {
+                let words = "a very long list of words, that goes on and on, and does not fit into the field at all, harbour, office";
+                messages_of(w, &[("The long name of a program that never ends and goes on", words), ("\u{65e5}\u{672c}\u{8a9e}", "")], Reach::Denied)
+            }),
         ];
         for (name, look, change) in states {
             let (mut w, mut win, ..) = page(now(look));
@@ -794,6 +857,8 @@ mod tests {
             change(&mut w, &mut win);
             for (width, height, scale, colours) in [(880.0, 660.0, 1.0, Colours::Dark), (880.0, 1040.0, 1.0, Colours::Light), (560.0, 480.0, 1.5, Colours::Dark), (880.0, 660.0, 1.0, Colours::Contrast)] {
                 let file = out.join(format!("{name}-{width}-{}-{colours:?}.png", (scale * 100.0) as u32));
+                // The messages are further down on the page.
+                let height = if name.starts_with("messages") { 1_500.0 } else { height };
                 shoot(&w, &file, width, height, scale, colours, None).unwrap();
             }
         }

@@ -194,6 +194,7 @@ impl Window {
             }
             Ask::BatteryPause { on } => v.battery_pause = *on,
             Ask::Autostart { on } => v.autostart = *on,
+            Ask::LockScreen { on } => (v.lock.on, v.lock.problem) = (*on, String::new()),
             Ask::Widgets { widgets } => v.widgets = widgets.clone(),
             Ask::RemoveSource { id } => v.sources.retain(|s| s.id != *id),
             Ask::Remove { id } => v.cards.retain(|c| c.item.id != *id),

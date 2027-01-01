@@ -169,11 +169,24 @@ mod bar {
         pub clock: bool,
         /// Every open app on every screen. Without it an app is only where it has a window.
         pub everywhere: bool,
+        /// How big the icons are when there is room, for a screen at 100 %.
+        #[serde(deserialize_with = "icon")]
+        pub icon: u32,
+    }
+
+    /// The size of the icons as it always was, and what one can choose.
+    pub const ICON: u32 = 52;
+    pub const ICONS: std::ops::RangeInclusive<u32> = 32..=72;
+
+    /// Anything strange is the usual size. It never costs the person the rest of what they chose.
+    fn icon<'a, D: serde::Deserializer<'a>>(from: D) -> Result<u32, D::Error> {
+        let size = Value::deserialize(from)?.as_f64().map(|v| v.round() as u32);
+        Ok(size.filter(|v| ICONS.contains(v)).unwrap_or(ICON))
     }
 
     impl Default for Parts {
         fn default() -> Parts {
-            Parts { start: true, bin: true, heat: true, arrow: true, signs: true, clock: true, everywhere: true }
+            Parts { start: true, bin: true, heat: true, arrow: true, signs: true, clock: true, everywhere: true, icon: ICON }
         }
     }
 
@@ -384,6 +397,10 @@ mod bar {
         assert!(!glass.plain() && Wish { motion: true, ..Wish::default() }.plain(), "how Glass moves changes nothing about a normal taskbar");
         fs::write(dir.join("taskbar.json"), r#"{"look":"neon","autohide":true}"#).unwrap();
         assert!(saved_wish(&dir).plain(), "an unknown look");
+        for (icon, size) in [("", 52), (r#","icon":64"#, 64), (r#","icon":63.7"#, 64), (r#","icon":31"#, 52), (r#","icon":73"#, 52), (r#","icon":-40"#, 52), (r#","icon":1e99"#, 52), (r#","icon":"big""#, 52), (r#","icon":null"#, 52), (r#","icon":[60]"#, 52)] {
+            fs::write(dir.join("taskbar.json"), format!(r#"{{"look":"glass","autohide":false,"parts":{{"clock":false{icon}}}}}"#)).unwrap();
+            assert_eq!(saved_wish(&dir).parts, Parts { clock: false, icon: size, ..Parts::default() }, "the file says {icon}, and the clock stays off");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

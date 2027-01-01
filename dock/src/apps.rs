@@ -455,7 +455,33 @@ fn file_name(path: &str) -> String {
     Path::new(path).file_stem().map_or(String::new(), |s| s.to_string_lossy().into())
 }
 
-fn top_windows() -> Vec<HWND> {
+/// Whether the desktop is what one sees: it is in front, and no window of an app lies above it. After a mere click on the wallpaper the
+/// windows are still there. None when what is in front says nothing about it, like the Start menu.
+pub fn desktop_shows(front: HWND) -> Option<bool> {
+    let style = |w: HWND| unsafe { GetWindowLongW(w, GWL_EXSTYLE) as u32 };
+    let there = |w: HWND| unsafe {
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(w, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as _, 4);
+        IsWindowVisible(w) != 0 && IsIconic(w) == 0 && cloaked == 0
+    };
+    let app = |w: HWND| unsafe {
+        let own = style(w) & WS_EX_APPWINDOW != 0 || (style(w) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0 && GetWindow(w, GW_OWNER).is_null());
+        there(w) && own
+    };
+    if front.is_null() {
+        return None;
+    }
+    let mut class = [0u16; 16];
+    let n = unsafe { GetClassNameW(front, class.as_mut_ptr(), 16) }.max(0) as usize;
+    if !matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW") {
+        // A dialog like Run is no app, but nothing may lie over it. What belongs to Windows, like the Start menu, stays on top.
+        return (app(front) || there(front) && style(front) & WS_EX_TOPMOST == 0).then_some(false);
+    }
+    // One that stays on top of everything does not hide the desktop.
+    Some(!top_windows().into_iter().take_while(|w| *w != front).any(|w| style(w) & WS_EX_TOPMOST == 0 && app(w)))
+}
+
+pub fn top_windows() -> Vec<HWND> {
     unsafe extern "system" fn add(w: HWND, list: LPARAM) -> i32 {
         (*(list as *mut Vec<HWND>)).push(w);
         1

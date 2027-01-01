@@ -281,7 +281,7 @@ mod tests {
             let left = PARTS.iter().filter(|(.., switch)| *switch(&mut parts)).count();
             assert_eq!(left, PARTS.len() - 1 - n);
         }
-        assert_eq!(parts, Parts { start: false, bin: false, heat: false, arrow: false, signs: false, clock: false, everywhere: false });
+        assert_eq!(parts, Parts { start: false, bin: false, heat: false, arrow: false, signs: false, clock: false, everywhere: false, icon: 52 });
     }
 
     #[test]

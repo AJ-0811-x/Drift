@@ -1,7 +1,7 @@
 //! The background as a whole, asked through the real pipe the way the window does it. Only screens, engine and the internet are invented.
 use crate::{
-    app::{self, App},
-    invented::Invented,
+    app::{self, lock::REFUSED, App},
+    invented::{Invented, OLD},
     pipe,
     store::{Item, Library, Widgets, DEFAULT},
     talk::{Ask, Card, Kind, Line, Question, Tell, View},
@@ -1008,12 +1008,13 @@ fn a_wallpaper_removed_on_another_computer_takes_its_film_along() {
 #[test]
 fn deleting_the_library_keeps_the_note_of_how_the_taskbar_was() {
     let dir = folder("forget");
-    let docks = ["taskbar.json", "dock.json", "island.json", "taskbar.damaged.json", "dock.damaged.json", "island.damaged.json", "island-muted.json", "island-muted.tmp", "taskbar-window.json", "taskbar-changes.bak", "taskbar-crash.txt"];
+    let docks = ["taskbar.json", "dock.json", "island.json", "taskbar.damaged.json", "dock.damaged.json", "island.damaged.json", "island-muted.json", "island-muted.tmp", "island-version.json", "island-version.tmp", "island-buttons.dat", "island-buttons.tmp", "island-buttons-damaged.dat", "widgets.json", "widgets.tmp", "widgets.damaged.json", "taskbar-window.json", "taskbar-changes.bak", "taskbar-crash.txt"];
     docks.iter().chain(&["library.json"]).for_each(|name| fs::write(dir.join(name), "[]").unwrap());
+    fs::create_dir(dir.join("island-icons")).unwrap();
     fs::write(dir.join("taskbar-changes.json"), r#"[{"what":"autohide","at":1,"before":[]}]"#).unwrap();
     app::wipe(&dir, false).unwrap();
     assert!(!dir.join("library.json").exists());
-    assert!(docks.iter().chain(&["taskbar-changes.json"]).all(|name| dir.join(name).exists()), "the taskbar still hides");
+    assert!(docks.iter().chain(&["taskbar-changes.json", "island-icons"]).all(|name| dir.join(name).exists()), "the taskbar still hides");
     fs::write(dir.join("taskbar-changes.json"), "[]").unwrap();
     app::wipe(&dir, false).unwrap();
     assert!(!dir.exists(), "nothing is changed any more, so everything goes");
@@ -1047,4 +1048,149 @@ fn only_half_files_of_drift_itself_are_deleted_at_the_start() {
     let left: Vec<&&str> = mine.iter().chain(&others).filter(|name| dir.join(name).exists()).collect();
     assert_eq!(left, others.iter().collect::<Vec<_>>());
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_lock_screen_follows_the_main_screen_and_the_old_picture_comes_back() {
+    let t = Try::new("lock");
+    let there = || String::from_utf8_lossy(&t.fake.lock.lock().unwrap().0).to_string();
+    let lock = || t.view.borrow().lock.clone();
+    let old = String::from_utf8_lossy(OLD).to_string();
+    t.put("a", None);
+    assert!(!lock().on && there() == old && !t.dir.join("lock").exists(), "off at first");
+    *t.fake.turns.lock().unwrap() = true;
+    t.fine(Ask::LockScreen { on: true });
+    let first = there();
+    assert!(first.contains("drift-") && lock().on && lock().old && lock().turns, "{first}, {:?}", lock());
+    assert_eq!((t.saved().lock.shows.as_str(), t.files("lock").len()), ("a", 2), "the old picture and the new one");
+    assert_eq!(fs::read(t.dir.join("lock").join("before.png")).unwrap(), OLD);
+    assert!(t.view.borrow().changes.iter().any(|c| c.contains("lock screen")));
+
+    let soon = |what: &str, good: &dyn Fn() -> bool| {
+        let end = Instant::now() + LONG;
+        while !good() {
+            assert!(Instant::now() < end, "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    t.put("b", Some("tall"));
+    t.put("c", Some("wide"));
+    soon("the next wallpaper", &|| t.saved().lock.shows == "c");
+    assert!(there() != first && t.files("lock").len() == 2, "{:?}", t.files("lock"));
+
+    // Off: the last one stays. On again with the same wallpaper: it is there already, and the old one is still the person's.
+    let last = there();
+    assert!(t.fine(Ask::LockScreen { on: false }).contains("stays"));
+    t.put("d", None);
+    thread::sleep(Duration::from_millis(1500));
+    assert!(there() == last && lock().old && !lock().on);
+    t.put("c", None);
+    t.fine(Ask::LockScreen { on: true });
+    assert_eq!((there(), fs::read(t.dir.join("lock").join("before.png")).unwrap()), (last, OLD.to_vec()));
+
+    t.fine(Ask::LockBack);
+    assert!(there() == old && !t.dir.join("lock").exists());
+    assert_eq!(t.saved().lock, Default::default());
+}
+
+#[test]
+fn a_lock_screen_that_windows_refuses_is_said_and_not_kept_on() {
+    let t = Try::new("lock-no");
+    t.put("a", None);
+    t.fake.lock.lock().unwrap().1 = true;
+    assert_eq!(t.ask(Ask::LockScreen { on: true }), (false, REFUSED.into()));
+    t.until("the line about it", |v| v.lock.problem == REFUSED && !v.lock.on && !v.lock.old);
+    t.fine(Ask::LockSettings);
+    assert_eq!(t.fake.opened.lock().unwrap().last().unwrap(), "ms-settings:lockscreen");
+    // Later it refuses only the next picture: the switch stays on, and the one from before is still offered.
+    t.fake.lock.lock().unwrap().1 = false;
+    t.fine(Ask::LockScreen { on: true });
+    t.fake.lock.lock().unwrap().1 = true;
+    t.put("b", None);
+    t.until("the line about the next one", |v| v.lock.problem == REFUSED && v.lock.on && v.lock.old);
+    assert_eq!(t.files("lock").len(), 2, "the old picture and the newest one");
+    assert_eq!(t.ask(Ask::LockBack), (false, REFUSED.into()));
+    assert!(t.view.borrow().lock.old, "it can be tried again");
+}
+
+#[test]
+fn a_picture_chosen_in_windows_is_kept_before_the_next_wallpaper_takes_its_place() {
+    let t = Try::new("lock-chosen");
+    t.put("a", None);
+    t.fine(Ask::LockScreen { on: true });
+    t.fake.lock.lock().unwrap().0 = b"holiday".to_vec();
+    t.put("b", None);
+    t.until("the next one", |v| v.lock.old && !v.lock.turns && t.saved().lock.shows == "b");
+    assert_ne!(t.fake.lock.lock().unwrap().0, b"holiday");
+    // The problem with one wallpaper is over when the one that is there comes back.
+    t.fake.lock.lock().unwrap().1 = true;
+    t.put("c", None);
+    t.until("the line", |v| v.lock.problem == REFUSED);
+    t.put("b", None);
+    t.until("no line", |v| v.lock.problem.is_empty());
+    t.fake.lock.lock().unwrap().1 = false;
+    t.fine(Ask::LockBack);
+    // The invented Windows gives every picture but the first one another name.
+    assert!(String::from_utf8_lossy(&t.fake.lock.lock().unwrap().0).contains("before."));
+}
+
+#[test]
+fn a_picture_that_windows_takes_late_is_never_kept_as_the_persons() {
+    let t = Try::new("lock-late");
+    let tried = || t.files("lock").into_iter().find(|f| f.contains("drift-")).unwrap();
+    let refused = |id: &str, before: String| {
+        t.put(id, None);
+        let end = Instant::now() + LONG;
+        // The file from before goes when Windows has refused the new one.
+        while tried() == before {
+            assert!(Instant::now() < end, "{id}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    t.put("a", None);
+    t.fine(Ask::LockScreen { on: true });
+    t.fake.lock.lock().unwrap().1 = true;
+    refused("b", tried());
+    // Now it comes after all, saved anew as Windows does, and the one after it is refused.
+    let (file, copy) = (t.dir.join("lock").join(tried()), t.dir.join("copy.jpg"));
+    drift_engine::ridgeline(&file, 320, 180, 12.0).unwrap();
+    drift_engine::still(&file, &copy, 320).unwrap();
+    t.fake.lock.lock().unwrap().0 = fs::read(&copy).unwrap();
+    refused("c", tried());
+    t.fake.lock.lock().unwrap().1 = false;
+    t.put("d", None);
+    t.until("the next one", |_| t.saved().lock.shows == "d");
+    assert_eq!(fs::read(t.dir.join("lock").join("before.png")).unwrap(), OLD);
+    t.fine(Ask::LockBack);
+    assert_eq!(t.fake.lock.lock().unwrap().0, OLD);
+}
+
+#[test]
+fn the_only_copy_of_the_old_picture_is_never_deleted() {
+    let mut t = Try::new("lock-stuck");
+    t.put("a", None);
+    t.fine(Ask::LockScreen { on: true });
+    t.fake.lock.lock().unwrap().1 = true;
+    let text = t.fine(Ask::RemoveAll { keys: true, library: true });
+    assert!(text.contains("before.png"), "{text}");
+    t.end();
+    assert_eq!(fs::read(t.dir.join("lock").join("before.png")).unwrap(), OLD);
+}
+
+#[test]
+fn removing_everything_leaves_a_lock_screen_of_the_persons_own() {
+    for (name, chosen, turns) in [("lock-gone", false, false), ("lock-spot", false, true), ("lock-own", true, false)] {
+        let mut t = Try::new(name);
+        t.put("a", None);
+        *t.fake.turns.lock().unwrap() = turns;
+        t.fine(Ask::LockScreen { on: true });
+        if chosen {
+            t.fake.lock.lock().unwrap().0 = b"holiday".to_vec();
+        }
+        let text = t.fine(Ask::RemoveAll { keys: true, library: false });
+        assert_eq!(text.contains("Choose your lock screen picture again"), turns, "{text}");
+        t.end();
+        assert_eq!(t.fake.lock.lock().unwrap().0, if chosen { b"holiday".to_vec() } else { OLD.to_vec() });
+        assert!(!t.dir.join("lock").exists());
+    }
 }

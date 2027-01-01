@@ -32,7 +32,6 @@ pub enum Want {
     Redraw,
     Resize,
     Close,
-    #[allow(dead_code)] // no widget sends one yet, and the host only draws again
     Message { name: &'static str, data: Value },
 }
 
@@ -123,6 +122,11 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// One that is not in the list of the dock's widgets.
+    pub fn new(widget: impl Widget + 'static) -> Instance {
+        Instance { widget: Box::new(widget), hover: None, pressed: false }
+    }
+
     pub fn update(&mut self, signs: &Signs, now: Instant) -> Result<Want, String> {
         self.widget.update(signs, now)
     }

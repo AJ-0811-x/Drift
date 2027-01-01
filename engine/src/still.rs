@@ -48,6 +48,17 @@ pub fn still(file: &Path, to: &Path, longest: u32) -> Res<Facts> {
     })
 }
 
+/// Two files with the same picture, even when one of them was saved anew and lost a little.
+pub fn alike(a: &Path, b: &Path) -> bool {
+    apart(|| Ok(matches!((grey(a), grey(b)), (Ok(a), Ok(b)) if (a.1, a.2) == (b.1, b.2) && near(&a.0, &b.0)))).unwrap_or(false)
+}
+
+/// At a sharp edge a few points lose more than all the others, so one in a thousand may.
+fn near(a: &[u8], b: &[u8]) -> bool {
+    let (sum, far) = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).fold((0, 0), |(sum, far), d| (sum + d as usize, far + (d > 8) as usize));
+    sum <= a.len() && far * 1000 <= a.len()
+}
+
 /// How far into the film a good picture is looked for, one after the other. The first ones are often black.
 const PLACES: [f64; 6] = [0.3, 0.55, 0.1, 0.75, 0.9, 0.0];
 /// So many are measured, because one alone can be blurred by a movement.
@@ -263,6 +274,38 @@ mod tests {
             assert!((found / true_width as f32 - 1.0).abs() < 0.12, "{true_width} was taken for {found}");
         }
         assert_eq!(sharp(&vec![90; w * h], w, h, w), 0.0, "there is nothing in it to tell by");
+    }
+
+    #[test]
+    fn a_picture_saved_anew_is_known_again_and_another_one_is_not() {
+        com();
+        let dir = std::env::temp_dir().join(format!("drift-alike-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (1024, 512);
+        let save = |name: &str, light: &dyn Fn(usize, usize) -> u8| {
+            let px = (0..w * h).flat_map(|i| [light(i % w, i / w); 4]).collect();
+            let file = dir.join(name);
+            Picture { w: w as u32, h: h as u32, px }.save(&file).unwrap();
+            file
+        };
+        // Blocks with hard edges, like windows of a house at night.
+        let house = |x: usize, y: usize| if (x / 37 + y / 23) % 2 == 0 { 250 } else { 5 };
+        let first = save("first.jpg", &house);
+        let again = dir.join("again.jpg");
+        super::still(&first, &again, w as u32).unwrap();
+        assert!(alike(&first, &again));
+        // One small lamp more, and everything a little lighter.
+        let lamp = save("lamp.jpg", &|x, y| if x < 40 && y < 40 { 128 } else { house(x, y) });
+        let light = save("light.jpg", &|x, y| house(x, y).saturating_add(4));
+        assert!(!alike(&first, &lamp));
+        assert!(!alike(&first, &light));
+        std::fs::remove_dir_all(dir).unwrap();
+        // What one in a thousand means.
+        let (mut a, b) = (vec![9u8; 2000], vec![0u8; 2000]);
+        a[2..].fill(0);
+        assert!(near(&a, &b));
+        a[2] = 9;
+        assert!(!near(&a, &b));
     }
 
     #[test]

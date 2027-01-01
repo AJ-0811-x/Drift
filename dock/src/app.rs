@@ -49,6 +49,7 @@ pub const STARTS: u32 = WM_APP + 10; // with the computer: 1 or 0
 pub const ISLAND: u32 = WM_APP + 11; // look again at what the island may show
 pub const TIMER_ON: u32 = WM_APP + 12; // with the seconds
 pub const ASKS: u32 = WM_APP + 13; // what does the menu want? One of the numbers below, and 0 for nothing
+pub const SIZE: u32 = WM_APP + 14; // how big are the icons? See size.rs
 
 const WITH_WINDOW: usize = 1;
 const STAY: usize = 2;
@@ -245,6 +246,7 @@ unsafe extern "system" fn on_message(w: HWND, message: u32, a: WPARAM, b: LPARAM
         }
         TIMER_ON => return timer(a) as LRESULT,
         ASKS => return app.asks.swap(0, SeqCst) as LRESULT,
+        SIZE => return glass::size::last(),
         PICK => pick(a as i32, b != 0),
         ICON => match b as u32 & 0xFFFF {
             WM_CONTEXTMENU => menu(w, a as i16 as i32, (a >> 16) as i16 as i32),
@@ -439,6 +441,11 @@ fn icon(message: NOTIFY_ICON_MESSAGE) {
             Shell_NotifyIconW(NIM_SETVERSION, &d);
         }
     }
+}
+
+/// Opens a page of the Windows settings, for example "ms-settings:notifications".
+pub fn windows_page(page: &'static str) {
+    unsafe { ShellExecuteW(null_mut(), null(), wide(page).as_ptr(), null(), null(), SW_SHOWNORMAL) };
 }
 
 /// Written new each time, so it is there wherever this program lies, and it fits to this version.

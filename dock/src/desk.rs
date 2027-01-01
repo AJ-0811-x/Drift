@@ -1,14 +1,28 @@
-//! The free widgets: which ones there are, and where each one is on the screens of now. The window that shows them does not exist yet.
-#![allow(dead_code)] // shortcut: only the tests use this until the trial with Win+D has shown that the window can work; take it out with the window
+//! The free widgets: which ones there are, and where each one is on the screens of now. `glass::free` shows them.
+pub mod editor;
+pub mod gallery;
+mod pen;
+pub mod place;
 pub mod tile;
+pub mod toast;
 
-use crate::glass::Screen;
+use crate::{glass::Screen, heat::Heat};
 use drift_common::{Desk, Res};
 use serde_json::{json, Value};
 
 /// The empty strip at the sides and at the top, and the one below that the dock needs. In points, for a screen at 100 %.
 const EDGE: f32 = 16.0;
 const FOOT: f32 = 88.0;
+thread_local! { static MORE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) } }
+
+pub fn foot() -> f32 {
+    FOOT + MORE.get()
+}
+
+/// A dock with larger icons needs more. With smaller ones nothing moves.
+pub fn room_for(icon: u32) {
+    MORE.set(icon.saturating_sub(drift_common::ICON) as f32);
+}
 
 /// Where the person put it: the screen by its hardware path, and how far it is from the nearer edges, in points. It changes only when the person moves it.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,7 +39,9 @@ pub struct Home {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
     pub n: u64,
-    pub values: Vec<tile::Chosen>,
+    pub tile: tile::Tile,
+    /// In front of the other windows, and not on the wallpaper.
+    pub top: bool,
     pub home: Home,
 }
 
@@ -58,35 +74,140 @@ impl Home {
         json!({"screen": self.screen, "name": self.name, "x": side(0), "y": side(1)})
     }
 
-    /// Left, top, width and height in pixels, on the screens of now. None while its screen is not there: then it waits, and is not moved to another one.
-    pub fn place(&self, size: [f32; 2], screens: &[(String, Screen)]) -> Option<[i32; 4]> {
-        let (_, s) = screens.iter().find(|(key, _)| *key == self.screen)?;
+    /// Left, top, width and height in pixels on this screen, also where it would leave the free part.
+    pub fn on(&self, s: &Screen, size: [f32; 2]) -> [i32; 4] {
         let [w, h] = size.map(|v| s.px(v));
         let at = |n: usize, long: i32| if self.far[n] { s.area[n + 2] - s.px(self.by[n]) - long } else { s.area[n] + s.px(self.by[n]) };
-        Some(inside(s, [at(0, w), at(1, h), w, h]))
+        [at(0, w), at(1, h), w, h]
     }
 }
 
-/// Moved into the free part of the screen. One that is too big for it keeps to the left and the top.
-fn inside(s: &Screen, [x, y, w, h]: [i32; 4]) -> [i32; 4] {
+/// The part of a screen where widgets may lie: left, top, right, bottom.
+fn area(s: &Screen) -> [i32; 4] {
     let ([left, top, right, bottom], edge) = (s.area, s.px(EDGE));
-    [x.min(right - edge - w).max(left + edge), y.min(bottom - s.px(FOOT) - h).max(top + edge), w, h]
+    [left + edge, top + edge, right - edge, bottom - s.px(foot())]
+}
+
+/// Moved into the free part of the screen. One that is too big for it keeps to the left and the top.
+pub fn inside(s: &Screen, [x, y, w, h]: [i32; 4]) -> [i32; 4] {
+    let [left, top, right, bottom] = area(s);
+    [x.min(right - w).max(left), y.min(bottom - h).max(top), w, h]
+}
+
+/// Each screen with its hardware path, which stays the same after a restart. One that Windows is just adding or taking away has none yet and is left out:
+/// its widgets wait until the next look.
+pub fn keyed(screens: &[Screen], known: &[drift_engine::Screen]) -> Vec<(String, Screen)> {
+    let same = |s: &Screen, k: &drift_engine::Screen| [k.at[0], k.at[1], k.at[0] + k.at[2], k.at[1] + k.at[3]] == s.area;
+    screens.iter().filter_map(|s| Some((known.iter().find(|k| same(s, k))?.key.clone(), *s))).collect()
 }
 
 /// None for what this program does not know: another kind, another size, a home that says nothing. That stays in the file.
 pub fn shown(entry: &Value) -> Option<Shown> {
-    if entry["kind"] != "temperatures" || entry["size"] != "M" {
+    if entry["kind"] != "temperatures" {
         return None;
     }
-    let values = entry["values"].as_array()?.iter().filter_map(tile::Chosen::read).collect();
-    Some(Shown { n: entry["n"].as_u64()?, values, home: Home::read(&entry["home"])? })
+    Some(Shown { n: entry["n"].as_u64()?, tile: tile::Tile::read(entry)?, top: entry["top"] == true, home: Home::read(&entry["home"])? })
 }
 
-/// Notes the new home of widget `n` and saves. Everything else in the file stays, also what this program does not know.
-pub fn moved(dir: &std::path::Path, desk: &mut Desk, n: u64, home: &Home) -> Res<()> {
-    let entry = desk.widgets.iter_mut().find(|entry| entry["n"] == n).ok_or("This widget is not there any more")?;
-    entry["home"] = home.json();
-    drift_common::save_desk(dir, desk)
+/// The one widget that says that HWiNFO is off: the biggest of those that want degrees. The others stay quiet.
+/// Only ask with widgets that have a place now, or it may be one that nobody sees.
+pub fn teller(all: &[Shown], heat: &Heat) -> Option<u64> {
+    let off = all.iter().filter(|w| w.tile.off(heat));
+    off.max_by_key(|w| (w.tile.size, std::cmp::Reverse(w.n))).map(|w| w.n)
+}
+
+/// The file with the widgets. While it cannot be read nothing is shown and nothing is saved, or all widgets in it would be lost.
+pub struct Store {
+    dir: std::path::PathBuf,
+    desk: Option<Desk>,
+}
+
+impl Store {
+    pub fn new(dir: &std::path::Path) -> Store {
+        Store { dir: dir.into(), desk: None }
+    }
+
+    /// Reads the file when that did not work before. Ask again after an error.
+    pub fn desk(&mut self) -> Res<&Desk> {
+        if self.desk.is_none() {
+            self.desk = Some(drift_common::saved_desk(&self.dir).map_err(|e| format!("widgets.json cannot be read now: {e}"))?);
+        }
+        Ok(self.desk.as_ref().expect("just read"))
+    }
+
+    pub fn shown(&mut self) -> Res<Vec<Shown>> {
+        Ok(self.desk()?.widgets.iter().filter_map(shown).collect())
+    }
+
+    /// Changes the widgets and saves them. After an error everything is as it was, here and in the file.
+    fn change<T>(&mut self, how: impl FnOnce(&mut Desk) -> Res<T>) -> Res<T> {
+        let mut new = self.desk()?.clone();
+        let back = how(&mut new)?;
+        drift_common::save_desk(&self.dir, &new)?;
+        self.desk = Some(new);
+        Ok(back)
+    }
+
+    /// Adds a widget and gives back its number. `moved` are the homes of those that make room for it: both or nothing.
+    pub fn add(&mut self, tile: &tile::Tile, home: &Home, moved: &[(u64, Home)]) -> Res<u64> {
+        self.change(|desk| {
+            let n = next(desk);
+            let mut entry = json!({"n": n, "kind": "temperatures", "top": false, "home": home.json()});
+            tile.write(&mut entry);
+            desk.widgets.push(entry);
+            settle(desk, moved)?;
+            Ok(n)
+        })
+    }
+
+    /// What it shows, whether it is in front, and the homes that change with its size.
+    pub fn set(&mut self, n: u64, tile: &tile::Tile, top: bool, moved: &[(u64, Home)]) -> Res<()> {
+        self.change(|desk| {
+            let entry = find(desk, n)?;
+            tile.write(entry);
+            entry["top"] = top.into();
+            settle(desk, moved)
+        })
+    }
+
+    /// The new homes of these widgets, in one go. Everything else in the file stays, also what this program does not know.
+    pub fn moved(&mut self, homes: &[(u64, Home)]) -> Res<()> {
+        self.change(|desk| settle(desk, homes))
+    }
+
+    /// Takes it out. Gives back the entry and where it stood, for `undo`.
+    pub fn remove(&mut self, n: u64) -> Res<(usize, Value)> {
+        self.change(|desk| {
+            let at = desk.widgets.iter().position(|entry| entry["n"] == n).ok_or(GONE)?;
+            Ok((at, desk.widgets.remove(at)))
+        })
+    }
+
+    /// It gets a new number when one that came later has its number.
+    pub fn undo(&mut self, (at, mut entry): (usize, Value)) -> Res<()> {
+        self.change(|desk| {
+            if desk.widgets.iter().any(|w| w["n"] == entry["n"]) {
+                entry["n"] = next(desk).into();
+            }
+            desk.widgets.insert(at.min(desk.widgets.len()), entry);
+            Ok(())
+        })
+    }
+}
+
+fn settle(desk: &mut Desk, homes: &[(u64, Home)]) -> Res<()> {
+    homes.iter().try_for_each(|(n, home)| Ok(find(desk, *n)?["home"] = home.json()))
+}
+
+/// A number that no widget has.
+fn next(desk: &Desk) -> u64 {
+    1 + desk.widgets.iter().filter_map(|w| w["n"].as_u64()).max().unwrap_or(0)
+}
+
+const GONE: &str = "This widget is not there any more";
+
+fn find(desk: &mut Desk, n: u64) -> Res<&mut Value> {
+    desk.widgets.iter_mut().find(|entry| entry["n"] == n).ok_or_else(|| GONE.into())
 }
 
 #[cfg(test)]
@@ -94,7 +215,15 @@ mod tests {
     use super::*;
     use drift_common::{save_desk, saved_desk};
 
-    const M: [f32; 2] = tile::SIZE;
+    const M: [f32; 2] = [352.0, 168.0];
+
+    /// The place of one alone.
+    fn placed(home: &Home, screens: &[(String, Screen)]) -> Option<[i32; 4]> {
+        match place::layout(&[(home.clone(), M)], screens)[0] {
+            place::At::On(_, at) => Some(at),
+            _ => None,
+        }
+    }
 
     fn screen(area: [i32; 4], scale: f32) -> Screen {
         Screen { id: 1, area, scale }
@@ -120,8 +249,8 @@ mod tests {
         for scale in [1.0, 1.5, 2.0] {
             let px = |v: f32| (v * scale) as i32;
             let screens = [("one".to_string(), screen([-px(1920.0), 0, 0, px(1080.0)], scale))];
-            assert_eq!(home([true, false], [40.0, 200.0]).place(M, &screens), Some([-px(392.0), px(200.0), px(352.0), px(168.0)]), "from the right, at {scale}");
-            assert_eq!(home([false, true], [40.0, 100.0]).place(M, &screens), Some([-px(1880.0), px(812.0), px(352.0), px(168.0)]), "from the bottom, at {scale}");
+            assert_eq!(placed(&home([true, false], [40.0, 200.0]), &screens), Some([-px(392.0), px(200.0), px(352.0), px(168.0)]), "from the right, at {scale}");
+            assert_eq!(placed(&home([false, true], [40.0, 100.0]), &screens), Some([-px(1880.0), px(812.0), px(352.0), px(168.0)]), "from the bottom, at {scale}");
         }
     }
 
@@ -133,7 +262,7 @@ mod tests {
             for (x, y) in (0..400).map(|n| (n * 13 - 700, n * 7 - 900)) {
                 let at = inside(&s, [x, y, w, h]);
                 let home = Home::of("one", "Screen 1", &s, [x, y, w, h]);
-                assert_eq!(home.place(M, &screens), Some(at), "{x} {y} at {scale}");
+                assert_eq!(placed(&home, &screens), Some(at), "{x} {y} at {scale}");
                 assert_eq!(Home::read(&home.json()), Some(home), "the file says the same");
                 assert!(at[0] >= 100 + s.px(16.0) && at[1] >= -300 + s.px(16.0) && at[0] + w <= 3940 - s.px(16.0) && at[1] + h <= 1860 - s.px(88.0));
             }
@@ -143,10 +272,10 @@ mod tests {
     #[test]
     fn a_small_screen_for_one_evening_changes_nothing() {
         let home = home([false, false], [1500.0, 800.0]);
-        let on = |area: [i32; 4], scale: f32| home.place(M, &[("one".to_string(), screen(area, scale))]);
+        let on = |area: [i32; 4], scale: f32| placed(&home, &[("one".to_string(), screen(area, scale))]);
         let before = on([0, 0, 1920, 1080], 1.0);
         assert_eq!(on([0, 0, 1280, 720], 1.0), Some([912, 464, 352, 168]), "as far as it can go");
-        assert_eq!(on([0, 0, 300, 200], 1.0), Some([16, 16, 352, 168]), "too small for it");
+        assert_eq!(on([0, 0, 300, 200], 1.0), None, "too small for it, so it waits");
         assert_eq!(on([0, 0, 1920, 1080], 1.0), before);
     }
 
@@ -154,29 +283,37 @@ mod tests {
     fn without_its_screen_a_widget_waits() {
         let s = screen([0, 0, 1920, 1080], 1.0);
         let home = home([false, false], [40.0, 40.0]);
-        assert_eq!(home.place(M, &[("two".to_string(), s)]), None, "it does not go to another screen");
-        assert_eq!(home.place(M, &[]), None);
-        assert!(home.place(M, &[("two".to_string(), s), ("one".to_string(), s)]).is_some(), "plugged in again");
+        assert_eq!(placed(&home, &[("two".to_string(), s)]), None, "it does not go to another screen");
+        assert_eq!(placed(&home, &[]), None);
+        assert!(placed(&home, &[("two".to_string(), s), ("one".to_string(), s)]).is_some(), "plugged in again");
     }
 
     #[test]
     fn what_the_program_does_not_know_stays_in_the_file() {
         let dir = folder("unknown");
         let odd = json!({"n": 2, "kind": "weather", "town": "Oslo"});
-        let (mut large, mut lost) = (entry(3), entry(4));
-        (large["size"], lost["home"]["x"]) = ("L".into(), json!(["middle", 3]));
-        let all = json!({"version": 3, "later": [1], "widgets": [entry(1), odd, large, lost]});
+        let (mut huge, mut lost, mut first) = (entry(3), entry(4), entry(1));
+        (huge["size"], lost["home"]["x"]) = ("XL".into(), json!(["middle", 3]));
+        first["values"] = json!([{"k": "fan", "m": "t"}, {"k": "cpu", "m": "b"}]);
+        let all = json!({"version": 3, "later": [1], "widgets": [first, odd, huge, lost]});
         std::fs::write(dir.join("widgets.json"), all.to_string()).unwrap();
-        let mut desk = saved_desk(&dir).unwrap();
-        assert_eq!(desk.widgets.iter().map(|w| shown(w).is_some()).collect::<Vec<_>>(), [true, false, false, false]);
+        let mut store = Store::new(&dir);
+        assert_eq!(store.desk().unwrap().widgets.iter().map(|w| shown(w).is_some()).collect::<Vec<_>>(), [true, false, false, false]);
 
         let s = screen([0, 0, 1920, 1080], 1.0);
-        moved(&dir, &mut desk, 1, &Home::of("two", "Screen 2", &s, [100, 90, 352, 168])).unwrap();
+        store.moved(&[(1, Home::of("two", "Screen 2", &s, [100, 90, 352, 168]))]).unwrap();
         let mut now: Value = serde_json::from_slice(&std::fs::read(dir.join("widgets.json")).unwrap()).unwrap();
         assert_eq!(now["widgets"][0]["home"], json!({"screen": "two", "name": "Screen 2", "x": ["left", 100.0], "y": ["top", 90.0]}));
         now["widgets"][0]["home"] = all["widgets"][0]["home"].clone();
         assert_eq!(now, all, "only its home is new");
-        assert!(moved(&dir, &mut desk, 9, &home([false; 2], [0.0; 2])).is_err());
+        assert!(store.moved(&[(9, home([false; 2], [0.0; 2]))]).is_err());
+
+        let mut tile = store.shown().unwrap()[0].tile.clone();
+        (tile.size, tile.values) = (tile::Size::Small, vec![tile::Chosen(8, tile::Mode::Degrees)]);
+        store.set(1, &tile, true, &[]).unwrap();
+        let first = &store.desk().unwrap().widgets[0];
+        assert_eq!(first["values"], json!([{"k": "c", "m": "t"}, {"k": "fan", "m": "t"}]), "the strange value is still there");
+        assert_eq!((shown(first).unwrap().tile, &first["top"]), (tile, &json!(true)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -192,10 +329,47 @@ mod tests {
             assert_eq!(std::fs::read_to_string(dir.join("widgets.damaged.json")).ok().as_deref(), Some(damaged));
         }
         std::fs::write(dir.join("widgets.json"), json!({"version": 1, "widgets": [entry(1)]}).to_string()).unwrap();
+        let before = std::fs::read(dir.join("widgets.json")).unwrap();
         let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 4).open(dir.join("widgets.json")).unwrap();
         assert!(saved_desk(&dir).is_err(), "nobody can read it now, so nobody may think there are none");
+        let (mut store, tile) = (Store::new(&dir), tile::Tile::fresh(tile::Size::Small, &Heat::default()));
+        assert!(store.shown().is_err() && store.add(&tile, &home([false; 2], [16.0; 2]), &[]).is_err(), "and nobody saves over it");
         drop(held);
+        assert_eq!(std::fs::read(dir.join("widgets.json")).unwrap(), before);
+        let gone = [(9, home([false; 2], [0.0; 2]))];
+        assert!(store.add(&tile, &home([false; 2], [16.0; 2]), &gone).is_err(), "one that makes room is gone: nothing is added");
+        assert_eq!(store.add(&tile, &home([false; 2], [16.0; 2]), &[]), Ok(2), "the next time it works, and the first one is still there");
+        let gone = store.remove(1).unwrap();
+        assert_eq!(store.shown().unwrap().iter().map(|w| w.n).collect::<Vec<_>>(), [2]);
+        store.undo(gone).unwrap();
+        assert_eq!(store.shown().unwrap().iter().map(|w| w.n).collect::<Vec<_>>(), [1, 2], "back at its place in the row");
+        assert_eq!(Store::new(&dir).shown(), store.shown(), "the file says the same");
+        let (taken, first) = (store.remove(2).unwrap(), store.shown().unwrap()[0].clone());
+        assert_eq!(store.add(&first.tile, &first.home, &[]).unwrap(), 2);
+        store.undo(taken).unwrap();
+        assert_eq!(store.shown().unwrap().iter().map(|w| w.n).collect::<Vec<_>>(), [1, 3, 2], "no number twice");
         assert_eq!(shown(&saved_desk(&dir).unwrap().widgets[0]).unwrap().home, home([true, false], [16.0, 200.5]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_screen_gets_the_key_of_the_one_at_its_place() {
+        let (one, two) = (screen([0, 0, 1920, 1080], 1.0), screen([-2560, 0, 0, 1440], 1.5));
+        let known = [drift_engine::Screen { key: "b".into(), at: [-2560, 0, 2560, 1440] }, drift_engine::Screen { key: "a".into(), at: [0, 0, 1920, 1080] }];
+        assert_eq!(keyed(&[one, two], &known).iter().map(|s| (s.0.as_str(), s.1.area)).collect::<Vec<_>>(), [("a", one.area), ("b", two.area)]);
+        assert_eq!(keyed(&[one, two], &known[..1]).len(), 1, "the other one is not known yet");
+    }
+
+    #[test]
+    fn only_one_widget_says_that_hwinfo_is_off() {
+        let widget = |n: u64, size: &str, mode: &str| {
+            let mut e = entry(n);
+            (e["size"], e["values"]) = (size.into(), json!([{"k": "cpu", "m": mode}]));
+            shown(&e).unwrap()
+        };
+        let all = [widget(1, "S", "t"), widget(2, "M", "b"), widget(3, "M", "t"), widget(4, "L", "u")];
+        assert_eq!(teller(&all, &Heat::default()), Some(2), "the biggest that wants degrees, and the older of two");
+        assert_eq!(teller(&all[3..], &Heat::default()), None);
+        assert_eq!(teller(&all, &crate::heat::tests::invented([[Some(50), Some(5)]; 5])), None);
     }
 }

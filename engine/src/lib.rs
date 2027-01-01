@@ -148,6 +148,11 @@ pub fn still(file: &Path, to: &Path, longest: u32) -> Res<Facts> {
     still::still(file, to, longest)
 }
 
+/// Two files with the same picture, even when one of them was saved anew and lost a little.
+pub fn alike(a: &Path, b: &Path) -> bool {
+    still::alike(a, b)
+}
+
 /// Ridgeline at this hour (0 to 24) as a JPG.
 pub fn ridgeline(to: &Path, width: u32, height: u32, hour: f32) -> Res<()> {
     still::ridgeline(to, width, height, hour)

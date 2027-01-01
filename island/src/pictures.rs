@@ -70,6 +70,7 @@ pub fn full() -> Now {
         heat: Some((54, TIME)),
         battery: Some(76),
         own: vec![],
+        messages: Vec::new(),
     }
 }
 
@@ -625,3 +626,8 @@ fn over_windows() {
         save(name, &all);
     }
 }
+
+#[path = "pictures_messages.rs"]
+mod messages;
+#[path = "pictures_versions.rs"]
+mod versions;

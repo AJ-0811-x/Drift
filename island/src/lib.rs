@@ -23,7 +23,7 @@ use std::sync::{mpsc, LazyLock};
 #[allow(unused_imports)]
 use windows::core::*;
 pub use show::Thing;
-pub use watch::{add_calendar, calendars, remove_calendar};
+pub use watch::{add_calendar, calendars, reach, remove_calendar, sources, Reach, Source};
 use window::Tell;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 
@@ -33,7 +33,7 @@ fn com() {
     LazyLock::force(&READY);
 }
 
-/// Which things may show. All on, except the calendar.
+/// Which things may show. All on, except the calendar and the messages.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -52,6 +52,11 @@ pub struct Settings {
     pub claude: bool,
     /// The number beside the time: the battery, also while there is a temperature.
     pub clock_battery: bool,
+    /// Messages of other programs, and of which ones.
+    pub messages: bool,
+    pub sources: Vec<Source>,
+    /// Asks GitHub once a day whether a newer version is out, and tells it.
+    pub versions: bool,
     /// Which goes first when several things run. What is not named keeps its usual place.
     pub order: Vec<Thing>,
     /// Over a window it says what runs, and is not only a line.
@@ -62,7 +67,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { on: true, music: true, volume: true, brightness: true, battery: true, bluetooth: true, copying: true, call: true, meeting: false, timer: true, privacy: true, claude: true, clock_battery: false, order: Vec::new(), details: true, motion: false }
+        Settings { on: true, music: true, volume: true, brightness: true, battery: true, bluetooth: true, copying: true, call: true, meeting: false, timer: true, privacy: true, claude: true, clock_battery: false, messages: false, sources: Vec::new(), versions: true, order: Vec::new(), details: true, motion: false }
     }
 }
 
@@ -70,7 +75,7 @@ impl Settings {
     /// Every thing that runs, the one that goes first at the front.
     pub fn order(&self) -> Vec<Thing> {
         use Thing::*;
-        let mut all = vec![Call, Meeting, Timer, Copying, Music, Privacy];
+        let mut all = vec![Call, Meeting, Timer, Copying, Music, Privacy, Messages];
         all.sort_by_key(|t| self.order.iter().position(|o| o == t).unwrap_or(usize::MAX));
         all
     }
@@ -97,6 +102,11 @@ impl Island {
 
     pub fn set(&self, settings: Settings) {
         self.tell.tell(|core| core.set(settings));
+    }
+
+    /// The dock tells its version. From now on a newer one is looked for, if the person wants that.
+    pub fn version(&self, own: &'static str) {
+        self.tell.tell(move |core| core.version(own));
     }
 
     /// Starts a timer. 0 ends the one that runs.
@@ -155,7 +165,7 @@ mod order_tests {
     #[test]
     fn what_the_person_put_first_goes_first_and_an_old_file_keeps_the_usual_order() {
         let old: Settings = serde_json::from_str(r#"{"music":false}"#).unwrap();
-        assert!(old.claude && !old.clock_battery);
+        assert!(old.claude && old.versions && !old.clock_battery);
         assert_eq!(old.order()[..2], [Thing::Call, Thing::Meeting]);
         let mine = Settings { order: vec![Thing::Music, Thing::Call], ..old };
         assert_eq!(mine.order()[..3], [Thing::Music, Thing::Call, Thing::Meeting]);

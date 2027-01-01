@@ -1,6 +1,6 @@
 //! Settings, and the questions that belong to them.
 use super::*;
-use crate::store::Widget;
+use crate::{app::lock::REFUSED, store::Widget};
 
 const CORNERS: [(&str, &str); 4] = [("top-left", "Top left"), ("top-right", "Top right"), ("bottom-left", "Bottom left"), ("bottom-right", "Bottom right")];
 const THEMES: [(&str, &str); 3] = [("light", "White"), ("dark", "Black"), ("backed", "On a panel")];
@@ -32,10 +32,11 @@ fn small(words: &str, msg: Msg) -> Node<Msg> {
 
 pub fn page(w: &Window) -> Node<Msg> {
     let v = &w.view;
-    let general = vec![
+    let mut general = vec![
         line("Start with Windows", "", [switch(v.autostart, "Start with Windows", |on| Msg::Ask(Ask::Autostart { on }))]),
         line("Pause on battery", "", [switch(v.battery_pause, "Pause on battery", |on| Msg::Ask(Ask::BatteryPause { on }))]),
     ];
+    general.splice(1..1, lock(w));
     let all = [
         head("Settings", []),
         group("General", general),
@@ -46,6 +47,27 @@ pub fn page(w: &Window) -> Node<Msg> {
         text(format!("Drift {}. When you close this window, your wallpapers go on. Drift's icon near the clock opens it again", v.version)).style(Style::Small).ink(Ink::Muted).lines(0),
     ];
     column([column(all).gap(24.0).max_width(680.0)])
+}
+
+fn lock(w: &Window) -> Vec<Node<Msg>> {
+    let l = &w.view.lock;
+    let waits = w.asked.values().any(|a| *a == Ask::LockBack);
+    let more = match () {
+        _ if !l.on && l.changed => "Off. The last picture stays until you choose another one",
+        _ if !l.changed && l.turns => "The lock screen shows a still picture. Windows does not play videos there. Now Windows changes your picture by itself. To get that back later, choose it again in Windows Settings",
+        _ => "The lock screen shows a still picture. Windows does not play videos there",
+    };
+    let settings = || small("Open lock screen settings", Msg::Ask(Ask::LockSettings)).key("lock settings");
+    let mut lines = vec![line("Use on lock screen", more, [switch(l.on, "Use on lock screen", |on| Msg::Ask(Ask::LockScreen { on })).key("lock on")])];
+    if !l.problem.is_empty() {
+        lines.push(line(&l.problem, "", (l.problem == REFUSED).then(settings)));
+    }
+    if l.old {
+        let more = if l.turns { "Windows changed it by itself before. To get that back, choose it again in Windows Settings" } else { "" };
+        let back = small(if waits { "Putting it back" } else { "Put my old picture back" }, Msg::Ask(Ask::LockBack)).disabled(waits);
+        lines.push(line("Your lock screen picture from before", more, [back.key("lock back")]));
+    }
+    lines
 }
 
 /// The same widgets with one change.

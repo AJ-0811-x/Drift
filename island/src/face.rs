@@ -1,5 +1,6 @@
 //! How everything looks: each thing as a small pill, as a large one, and tiny. All sizes are for a screen at 100 %.
 mod chart;
+mod messages;
 
 use crate::{
     draw::*,
@@ -68,6 +69,12 @@ pub enum Act {
     Chart,
     /// One of the own buttons of the person.
     Own(u8),
+    /// The program of this number in the list of those with messages.
+    Open(u8),
+    /// The messages are not counted any more.
+    Clear,
+    /// The page of the newest version.
+    Newest,
 }
 
 /// The button under the mouse, and whether it is held.
@@ -239,6 +246,7 @@ impl Artist {
         };
         let wide = (size * 0.125 * self.scale).max(2.0);
         match thing {
+            Thing::Messages => return self.waiting_badge(now, size),
             Thing::Call => disc(GREEN, "\u{e717}"),
             Thing::Privacy if size > 24.0 => match now.uses.camera {
                 Some(_) => disc(GREEN, "\u{ea0c}"),
@@ -302,6 +310,7 @@ impl Artist {
                 format!("{}{by}{}", m.title, if m.playing { "" } else { ", paused" })
             }),
             Thing::Privacy => Some([Some(self.in_use(now)), now.uses.camera.clone().or(now.uses.microphone.clone())].into_iter().flatten().collect::<Vec<_>>().join(": ")),
+            Thing::Messages => Some(self.waiting_says(now)),
         };
         says.unwrap_or_default()
     }
@@ -326,7 +335,7 @@ impl Artist {
         let colour = match thing {
             Thing::Call => GREEN,
             // Not orange: that is a question that waits.
-            Thing::Meeting | Thing::Timer => WHITE,
+            Thing::Meeting | Thing::Timer | Thing::Messages => WHITE,
             // Not blue as in its pill: that is the line at rest.
             Thing::Copying => PURPLE,
             Thing::Music => now.music.as_ref().map_or(WHITE, |m| m.colour()),
@@ -367,12 +376,14 @@ impl Artist {
             Bit::Runs(Thing::Privacy) if now.uses.camera.is_some() => ("\u{ea0c}", WHITE),
             Bit::Runs(Thing::Privacy) if mic(now).is_some() => ("\u{f781}", mic(now).unwrap_or(RED)),
             Bit::Runs(Thing::Privacy) => ("\u{ec71}", WHITE),
+            Bit::Runs(Thing::Messages) => ("\u{e8bd}", WHITE),
         }
     }
 
     /// Over a title bar: a sign and the one thing that matters, and only the sign of what comes second.
     fn brief(&self, first: Bit, second: Option<Bit>, now: &Now) -> Face {
         let (time, middle) = (now.time, self.px(BRIEF / 2.0));
+        let (place, whom) = if first == Bit::Runs(Thing::Messages) { self.waiting_brief(now) } else { Default::default() };
         // The words, their colour, and the longest that they become while only numbers run.
         let (text, colour, longest) = match first {
             Bit::Needs => ("needs you".into(), ORANGE, String::new()),
@@ -391,8 +402,9 @@ impl Artist {
             Bit::Runs(Thing::Copying) => (format!("{}%", now.copying.as_ref().map_or(0, |c| c.percent)), WHITE, "100%".into()),
             Bit::Runs(Thing::Music) => (now.music.as_ref().map_or(String::new(), |m| m.title.trim().into()), WHITE, String::new()),
             Bit::Runs(Thing::Privacy) => (String::new(), WHITE, String::new()),
+            Bit::Runs(Thing::Messages) => (place.clone(), WHITE, String::new()),
         };
-        let words = |text: &str| self.words(text, 12.0, 600, 2.0 * TITLE);
+        let words = |text: &str| self.words(text, 12.0, 600, if first == Bit::Runs(Thing::Messages) { TITLE } else { 2.0 * TITLE });
         let text = (!text.is_empty()).then(|| words(&text)).filter(|w| first != Bit::Runs(Thing::Music) || w.w <= self.px(TITLE));
         // All digits are as wide as a 0, so the piece stands still while they run.
         let steady = words(&longest.replace(|c: char| c.is_ascii_digit(), "0")).w;
@@ -420,6 +432,9 @@ impl Artist {
         if let Some(text) = &text {
             x = at + text.w.max(steady);
         }
+        let whom = whom.map(|w| (x + self.px(5.0), w));
+        let end = x; // of the words, without the name
+        x = whom.as_ref().map_or(x, |(at, w)| at + w.w);
         let off = mic(now).filter(|_| [Some(first), second].into_iter().flatten().all(|b| self.bit(b, now).0 != "\u{f781}"));
         let signs = [second.map(sign), off.map(|colour| {
             let (mut p, sign) = (Picture::new(size, size), self.sign("\u{f781}", 13.0));
@@ -430,14 +445,21 @@ impl Artist {
         let gap = self.px(8.0);
         f.picture = Picture::new(x + signs.len() as i32 * (gap + size) + edge, self.px(BRIEF));
         if let Some(text) = text {
-            text.draw(&mut f.picture, at + (x - at - text.w) / 2, middle, colour);
+            text.draw(&mut f.picture, at + (end - at - text.w) / 2, middle, colour);
+        }
+        if let Some((at, whom)) = whom {
+            whom.draw(&mut f.picture, at, middle, GREY);
         }
         for p in signs {
             f.picture.lay(&p, x + gap, middle - size / 2, 1.0);
             x += gap + size;
         }
 
-        let say = |bit| if let Bit::Runs(thing) = bit { self.says(thing, now) } else { "Claude needs you".into() };
+        let say = |bit| match bit {
+            Bit::Needs => "Claude needs you".into(),
+            Bit::Runs(Thing::Messages) => self.waiting_brief_says(now),
+            Bit::Runs(thing) => self.says(thing, now),
+        };
         f.says = [Some(first), second].into_iter().flatten().map(say).collect::<Vec<_>>().join(", ");
         if first != Bit::Runs(Thing::Call) {
             f.says += &off_says(now);
@@ -541,6 +563,7 @@ impl Artist {
                 f.bars = self.bars(now, wide - 14.0, SMALL / 2.0, 14.0);
                 f
             }
+            Thing::Messages => self.waiting_small(now),
             Thing::Privacy => {
                 let mut f = self.line(badge, &[(&time_of_day(time), WHITE, 90.0)]);
                 if mic(now).is_some() {
@@ -554,7 +577,7 @@ impl Artist {
             self.mic_off(&mut f, now);
         }
         f.says = self.says(thing, now);
-        if matches!(thing, Thing::Music | Thing::Privacy) {
+        if matches!(thing, Thing::Music | Thing::Privacy | Thing::Messages) {
             f.says += &format!(", {}", time_of_day(time));
         }
         if thing != Thing::Call {
@@ -744,10 +767,20 @@ impl Artist {
             }
             Own(name, said, bad) => (self.line(None, &[(name, WHITE, 130.0), (said, if *bad { ORANGE } else { GREY }, 250.0)]), format!("{name}: {said}")),
             Finished(project) => (self.claude("\u{e73e}", "Claude finished", project, WHITE, GREEN, press), format!("Claude finished {project}")),
+            Message(came) => self.message(came, now),
+            Version(version) => self.version(version, press),
             Asks(project) => (self.claude("\u{e897}", "Claude needs you", project, ORANGE, ORANGE, press), format!("Claude needs you {project}")),
         };
         f.says = says;
         Some(f)
+    }
+
+    /// The cross hides it until the next newer one, the rest opens the page.
+    fn version(&self, version: &str, press: Press) -> (Face, String) {
+        let says = format!("Version {version} is out");
+        let mut f = self.claude("\u{e946}", &says, "", WHITE, BLUE, press);
+        f.buttons.push(Button { area: [0, 0, f.picture.w, f.picture.h], name: "Open the download page".into(), act: Act::Newest });
+        (f, format!("{says} of Drift Taskbar"))
     }
 
     /// An empty card with its badge.
@@ -796,6 +829,7 @@ impl Artist {
         let tinted = |colour: u32| [colour & 0x00ff_ffff | 0x4d00_0000, colour];
         Some(match thing {
             Thing::Music => self.music(now, press)?,
+            Thing::Messages => self.waiting_large(now, press)?,
             Thing::Call => {
                 let (call, off) = (now.call.as_ref()?, mic(now));
                 let text = clock(time.saturating_sub(call.since) / 1000);
@@ -1096,14 +1130,16 @@ mod tiny_tests {
         };
         let few = |now: Now| Now { music: now.music.map(|m| Music { length: 0, can: [false, true, false], ..m }), timer: now.timer.map(|t| Timer { end: 1, ..t }), ..now };
         let (camera, microphone) = (Some("Camera".to_string()), Some("Camera".to_string()));
-        let states = [full(), all(full()), Now { team: None, ..all(full()) }, few(full()), Now::default(), Now { muted: true, ..full() }, call(Call { blind: true, ..Call::default() }), call(Call { quiet: Some(true), ..Call::default() }), Now { uses: Uses { camera, microphone }, ..full() }];
-        let things = [Thing::Call, Thing::Meeting, Thing::Timer, Thing::Copying, Thing::Music, Thing::Privacy];
+        let wait = |many: usize, number| Now { messages: (0..many).map(|i| crate::now::Waiting { id: i.to_string(), name: long(), icon: None, number }).collect(), ..full() };
+        let came = |place: &str, from: &str| Message(crate::now::Arrived { id: "0".into(), place: place.into(), from: from.into() });
+        let states = [wait(1, 3), wait(3, 400), wait(9, 400), Now { news: Some(came("#harbour", "Mina")), ..wait(1, 1) }, Now { news: Some(came(&long(), "Mina")), ..wait(1, 1) }, full(), all(full()), Now { team: None, ..all(full()) }, few(full()), Now::default(), Now { muted: true, ..full() }, call(Call { blind: true, ..Call::default() }), call(Call { quiet: Some(true), ..Call::default() }), Now { uses: Uses { camera, microphone }, ..full() }];
+        let things = [Thing::Call, Thing::Meeting, Thing::Timer, Thing::Copying, Thing::Music, Thing::Privacy, Thing::Messages];
         let mut forms: Vec<(Form, std::rc::Rc<Now>)> = vec![];
         for now in states.map(std::rc::Rc::new) {
             forms.extend(things.iter().flat_map(|t| [Form::Small(*t, None), Form::Large(*t), Form::Brief(Bit::Runs(*t), None), Form::Brief(Bit::Needs, Some(Bit::Runs(*t)))]).chain([Form::Tools, Form::Clock]).map(|f| (f, now.clone())));
         }
-        for news in [Volume(100, false), Volume(0, true), Brightness(100), Power(true, 100), Low(4), Joined(long(), Some(100)), Joined("i".into(), None), TimeUp, Own(long(), "Not found. Was it moved or deleted?", true), Finished(String::new()), Finished("Website".into()), Finished(long()), Asks("i".into()), Asks(long())] {
-            forms.push((Form::News, Now { news: Some(news), ..full() }.into()));
+        for news in [Volume(100, false), Volume(0, true), Brightness(100), Power(true, 100), Low(4), Joined(long(), Some(100)), Joined("i".into(), None), TimeUp, Own(long(), "Not found. Was it moved or deleted?", true), Finished(String::new()), Finished("Website".into()), Finished(long()), Asks("i".into()), Asks(long()), came("#harbour", "Mina"), came(&long(), "Maximiliana"), Version("1.3.0".into()), Version("999.999.999".into())] {
+            forms.push((Form::News, Now { news: Some(news), ..wait(1, 1) }.into()));
         }
         let mut wrong = vec![];
         for scale in [1.0, 1.5, 2.0] {
@@ -1117,8 +1153,8 @@ mod tiny_tests {
                     if let Some((badge, [x, y])) = &f.badge {
                         seen.lay(badge, *x, *y, 1.0);
                     }
-                    for area in f.bars.iter().map(|b| b.area).chain(f.buttons.iter().map(|b| b.area)) {
-                        // The ends of a button are round.
+                    for area in f.bars.iter().map(|b| b.area).chain(f.buttons.iter().map(|b| b.area)).filter(|a| *a != [0, 0, w, h]) {
+                        // The ends of a button are round. One under the whole pill is not seen.
                         let area = area.map(|v| v as f32);
                         seen.round_box(area, area[2].min(area[3]) / 2.0, 0xffff_ffff);
                     }

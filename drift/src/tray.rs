@@ -1,6 +1,6 @@
 //! The background program from its start to its end: only one of them at a time, the icon near the clock with its menu, and the window.
 use crate::{
-    app::{self, App, Walls, World},
+    app::{self, lock, App, Walls, World},
     commands::{self, Names},
     invented::Invented,
     pipe::{self, Pipe},
@@ -167,6 +167,7 @@ fn real(quit: Box<dyn Fn() + Send + Sync>) -> World {
         }),
         still: Box::new(drift_engine::still),
         ridgeline: Box::new(drift_engine::ridgeline),
+        lock: lock::Hand::real(),
         open: Box::new(open_outside),
         quit,
         commons: COMMONS.into(),

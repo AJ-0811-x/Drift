@@ -143,7 +143,9 @@ pub fn run(args: &[&str]) -> i32 {
         ["quit" | "--quit"] => fine(quit(&names)),
         ["rollback" | "--undo"] => {
             let quit = fine(quit(&names));
-            changes(&dir).undo(|_| true).and(quit)
+            // Only when nobody else writes into the library.
+            let lock = if quit.is_ok() { app::lock::leave(&dir, &app::lock::Hand::real()) } else { Ok(()) };
+            changes(&dir).undo(|_| true).and(quit).and(lock)
         }
         _ => {
             let _ = writeln!(std::io::stderr(), "{HELP}");

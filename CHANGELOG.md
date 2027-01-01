@@ -1,5 +1,35 @@
 # Changes
 
+## 1.2.0
+
+### Added
+
+**Drift Taskbar**
+
+- **Widgets on the desktop:** temperatures and use, as small glass windows in three sizes that lie behind your programs. Right-click the temperatures in the dock and choose "Add widgets". Press Win + D to see them, click one to change it, drag it to another place.
+- **Icon size:** a slider in the settings of the Glass look, from small to large. The dock shows each size while you move it.
+- **New messages:** the island says for 5 seconds where a message came from, never what it says, and then how many wait in which program. A click opens the program. Off at first; choose the programs in Settings > Island.
+- **New versions:** the island tells you when one is out. It asks GitHub once a day and installs nothing. Switch: Settings > General.
+
+**Drift**
+
+- **Lock screen:** "Use on lock screen" shows a still picture of the wallpaper on your main screen, and changes with it. Off at first. Drift keeps your old picture and can put it back.
+- Drift keeps a copy of its library, so that your list comes back after an older Drift was installed over a newer one.
+
+### Improved
+
+- An own button that opens a program file asks before it does so the first time, also when the file is only named ".exe".
+- Removing an app together with its own files takes the widgets and the island's buttons along.
+
+### Fixed
+
+- A muted call ended in the island when the tab row was almost full.
+- Pictures, widgets and lock screen settings were gone from the list after Drift 0.4.0 had been installed over 1.0 or newer.
+
+### Removed
+
+- Nothing.
+
 ## 1.1.0
 
 Drift Taskbar only. Drift stays at 1.0.0. The changes of 1.0.1, which was never published, are in here.

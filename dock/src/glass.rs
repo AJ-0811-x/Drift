@@ -3,7 +3,9 @@
 //! read and drawn, and 0.1 s later it shows. Its glass is a blurred picture of what was behind it then, see still.rs. When another window
 //! comes to the front, a second window below it takes over, which is nothing but glass of Windows. All of it runs on the engine's
 //! thread, so the watchdog notices when it hangs.
+mod free;
 mod sheet;
+pub(crate) mod size;
 pub(crate) mod stage;
 mod status;
 mod still;
@@ -14,6 +16,7 @@ mod pinned;
 use crate::{
     app,
     apps::{self, Apps, Who},
+    desk,
     draw::{frame, Picture, Tile, Words, CORNER, GROWN},
     heat::{self, Heat},
     signs::{Reader, Signs},
@@ -56,7 +59,7 @@ use windows_numerics::Vector2;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
-        Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH},
+        Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_USE_HOSTBACKDROPBRUSH},
         Gdi::{
             EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
             MONITOR_DEFAULTTONULL,
@@ -82,7 +85,7 @@ const FEET: f32 = 14.0; // below the icons, where the dots are
 const ROUND: f32 = 24.0;
 const LIFT: f32 = 10.0; // between the dock and the edge of the screen
 const SIDE: f32 = 100.0; // room left and right of it in the picture, for the shadow and for long names
-const ABOVE: f32 = 52.0; // the same above it
+const ABOVE: f32 = 60.0; // the same above it, enough for the name over the largest icon
 const ROW: f32 = 28.0; // of the list
 const LOW: f32 = 20.0; // the same when there are many
 const BREAK: f32 = 9.0; // the line between two parts of a menu
@@ -437,12 +440,12 @@ fn gap(icon: i32) -> i32 {
 }
 
 /// The size of the icons, and how many apps get a place of their own. Start, the line and the bin are always there.
-/// `grown`: so many icons wider the dock gets when they grow.
-fn fits(apps: usize, room: i32, grown: f32, scale: f32) -> (i32, usize) {
+/// `grown`: so many icons wider the dock gets when they grow. `icon`: the size that the person chose.
+fn fits(apps: usize, room: i32, grown: f32, scale: f32, icon: u32) -> (i32, usize) {
     let px = |v: f32| (v * scale).round() as i32;
     let width = |icon: i32, icons: i32| 2 * px(PAD) + icons * (icon + gap(icon)) + px(1.0) + (icon as f32 * grown).ceil() as i32;
     let icons = apps as i32 + 2;
-    if let Some(size) = (px(SMALLEST)..=px(ICON)).rev().find(|size| width(*size, icons) <= room) {
+    if let Some(size) = (px(SMALLEST)..=px(icon as f32)).rev().find(|size| width(*size, icons) <= room) {
         return (size, apps);
     }
     // Then one more is needed, for the list of those without a place.
@@ -495,6 +498,10 @@ unsafe extern "system" fn on_message(w: HWND, message: u32, a: WPARAM, b: LPARAM
                 all.push(b);
             }
         }),
+        WM_WINDOWPOSCHANGING => {
+            free::hold(w, b);
+            return DefWindowProcW(w, message, a, b);
+        }
         _ => return DefWindowProcW(w, message, a, b),
     }
     0
@@ -630,6 +637,13 @@ impl Layer {
                 None => all,
             };
             EndDeferWindowPos(all);
+        }
+    }
+
+    /// Windows puts both windows together as always, only nobody sees them while this is on.
+    fn cloak(&self, on: bool) {
+        for w in [Some(self.over), self.glass.as_ref().map(|g| g.window)].into_iter().flatten() {
+            unsafe { DwmSetWindowAttribute(w, DWMWA_CLOAK as u32, &(on as i32) as *const i32 as _, 4) };
         }
     }
 
@@ -853,10 +867,10 @@ fn look(s: &Screen, parts: Parts, apps: &mut Apps, status: Option<i32>, chip: i3
     apps.look();
     let all = apps.on((!parts.everywhere).then_some(s.id)).len();
     let room = |right: i32| right - s.area[0] - s.px(12.0);
-    let beside = |chip: i32| status.map(|left| fits(all, room(left - chip - s.px(AWAY)), 1.25, s.scale)).filter(|(_, most)| *most == all);
+    let beside = |chip: i32| status.map(|left| fits(all, room(left - chip - s.px(AWAY)), 1.25, s.scale, parts.icon)).filter(|(_, most)| *most == all);
     // For the chip the icons may be a bit smaller, but it never sends an app or the status piece out of the row.
     let ((size, most), has) = beside(chip).map(|fits| (fits, chip > 0)).or_else(|| beside(0).map(|fits| (fits, false))).unwrap_or_else(|| {
-        (fits(all, room(s.area[2] - s.px(12.0)), 0.84, s.scale), chip > 0) // too many for one row with the status piece
+        (fits(all, room(s.area[2] - s.px(12.0)), 0.84, s.scale, parts.icon), chip > 0) // too many for one row with the status piece
     });
     apps.load(size, theme("SystemUsesLightTheme"));
     (size, most, if has { chip } else { 0 })
@@ -1193,10 +1207,12 @@ impl Dock {
             }
             if self.low != Some(low) {
                 self.low = Some(low);
+                self.base.layer.cloak(self.old.is_some()); // or a larger old one is seen behind the new one
                 self.base.layer.place([left, bottom - self.base.frame.h + low], [left, self.top() + low]);
             }
             if self.old.is_some() {
                 unsafe { (DwmFlush(), DwmFlush()) }; // Windows needs up to two pictures until a new window has something in it
+                self.base.layer.cloak(false);
                 self.old = None;
                 self.way.start = stage::now();
             }
@@ -1333,6 +1349,7 @@ impl Dock {
                 self.open_widget(id, &serde_json::json!({ "pinned": true }), signs);
             }
             Some(Row::Settings) => app::open_window(),
+            Some(Row::Add) => free::ask(),
             Some(Row::Line) | None => {}
         }
     }
@@ -1406,6 +1423,7 @@ impl Dock {
         if !rows.is_empty() {
             rows.push((String::new(), Row::Line));
         }
+        rows.push(("Add widgets".into(), Row::Add));
         rows.push(("Drift Taskbar settings".into(), Row::Settings));
         rows
     }
@@ -1557,6 +1575,8 @@ enum Row {
     // The menu with the widgets has these.
     /// A widget by its id, and whether it is open.
     Widget(&'static str, bool),
+    /// The picture of every size of a free widget.
+    Add,
     /// The window of this app.
     Settings,
 }
@@ -1601,7 +1621,7 @@ impl List {
 
     /// The menu with the widgets, also while none has something to show.
     fn of_widgets(&self) -> bool {
-        matches!(self.rows.first(), Some((_, Row::Widget(..) | Row::Settings)))
+        matches!(self.rows.first(), Some((_, Row::Widget(..) | Row::Add | Row::Settings)))
     }
 
     /// Where the words start: behind the check mark, behind the dot of the window in front, or behind the small icons.
@@ -1808,6 +1828,8 @@ pub struct Glass {
     /// Since when the Windows taskbar is back, because somebody wanted it.
     visit: Option<Instant>,
     panel: tray::Forgotten,
+    free: free::Free,
+    trying: size::Trying,
 }
 
 impl Glass {
@@ -1819,7 +1841,7 @@ impl Glass {
         }
         unsafe { RegisterShellHookWindow(ear) };
         let (parts, reader) = (Parts::default(), Reader::new());
-        let mut glass = Glass { apps, docks: vec![], aside: None, ear, beat: Beat::default(), start: stage::now(), later: 0, always: false, parts, reader, heat: None, visit: None, panel: tray::Forgotten::default() };
+        let mut glass = Glass { apps, docks: vec![], aside: None, ear, beat: Beat::default(), start: stage::now(), later: 0, always: false, parts, reader, heat: None, visit: None, panel: tray::Forgotten::default(), free: free::Free::new(drift_common::data_dir()), trying: size::Trying::default() };
         // It does very little, but when it moves every picture has to be there in time, also while the computer is busy.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         let signs = stage::signs(&mut glass.reader).into_owned();
@@ -1842,7 +1864,7 @@ impl Glass {
             let busy = self.step();
             hear(); // before the wait: only then Windows sends the new width of the glass, and it belongs to the icons that were just shown
             // While something moves it waits for the next picture of the screen, on two screens for that of the newer dock.
-            let moving = self.docks.last().map(|d| d.screen.id).or(self.aside.as_ref().map(|l| l.screen.id));
+            let moving = self.docks.last().map(|d| d.screen.id).or(self.aside.as_ref().map(|l| l.screen.id)).or(self.free.moving());
             if !busy || !moving.is_some_and(|id| self.beat.wait(windows::Win32::Graphics::Gdi::HMONITOR(id as _))) {
                 unsafe { MsgWaitForMultipleObjects(0, null(), 0, if self.docks.is_empty() { 40 } else { 10 }, QS_ALLINPUT) };
             }
@@ -1851,8 +1873,9 @@ impl Glass {
     }
 
     fn step(&mut self) -> bool {
-        if self.parts.heat != self.heat.is_some() {
-            self.heat = self.parts.heat.then(heat::Reader::new);
+        let wants = self.parts.heat || self.free.wants_heat();
+        if wants != self.heat.is_some() {
+            self.heat = wants.then(heat::Reader::new);
         }
         // Switched off: a pinned panel fades away.
         if !self.parts.heat {
@@ -1869,6 +1892,8 @@ impl Glass {
             let signs = stage::signs(&mut self.reader);
             pinned::alone(&mut self.aside, &clicks, mouse, &signs, moves, &mut busy);
         }
+        desk::room_for(self.parts.icon);
+        self.free.step(mouse, &clicks, moves, &mut busy);
         busy
     }
 
@@ -1877,7 +1902,9 @@ impl Glass {
         // The menu leaves a pinned panel as it is.
         let pinned = self.aside.as_ref().is_some_and(List::stays);
         let asked = mouse.filter(|_| ASKED.swap(false, SeqCst) && !pinned).and_then(|m| screen(screen_at(m)));
-        if let Some(s) = asked.or(mouse.and_then(touched).filter(|_| now >= self.later)) {
+        let trying = self.trying.runs(self.parts.icon, now);
+        let edge = |m| if trying && self.docks.is_empty() { screen(screen_at(m)) } else { touched(m) };
+        if let Some(s) = asked.or(mouse.and_then(edge).filter(|_| now >= self.later)) {
             if !self.docks.iter().any(|d| d.screen.id == s.id) {
                 let dock = if stage::full_screen(s.area) || stage::covered(s.area) { None } else { Dock::new(s, self.parts, &stage::signs(&mut self.reader), &mut self.apps, now) };
                 match dock {
@@ -1904,6 +1931,15 @@ impl Glass {
             return clicks;
         }
         let (parts, aside) = (self.parts, &mut self.aside);
+        // Another size changes the dock that is there. It does not go and come again.
+        for d in &mut self.docks {
+            if d.parts.icon != parts.icon {
+                (d.parts.icon, d.looked) = (parts.icon, 0);
+            }
+            if trying {
+                d.shows = Shows { on: true, since: None };
+            }
+        }
         self.docks.retain(|d| d.parts == parts); // something was switched on or off, so it comes again
         let (signs, apps) = (stage::signs(&mut self.reader), &mut self.apps);
         self.docks.retain_mut(|d| {
@@ -1918,6 +1954,7 @@ impl Glass {
             }
             stays
         });
+        size::tell(&self.docks);
         // A new panel is the only one.
         if let Some(new) = self.docks.iter().position(|d| d.opened) {
             // One that opened pinned is in there itself.
@@ -2267,7 +2304,7 @@ pub(crate) mod tests {
     /// A Glass with invented apps, without the taskbar and the shell hook of Glass::new.
     fn glass(apps: Apps) -> Glass {
         let ear = window(0, [0; 4], "Drift ear");
-        Glass { apps, docks: vec![], aside: None, ear, beat: Beat::default(), start: stage::now(), later: 0, always: false, parts: Parts::default(), reader: Reader::new(), heat: None, visit: None, panel: tray::Forgotten::default() }
+        Glass { apps, docks: vec![], aside: None, ear, beat: Beat::default(), start: stage::now(), later: 0, always: false, parts: Parts::default(), reader: Reader::new(), heat: None, visit: None, panel: tray::Forgotten::default(), free: free::Free::new(None), trying: Default::default() }
     }
 
     /// The whole way through Glass::step: the script has the mouse and the time, and the clicks are real messages to the windows.
@@ -2823,7 +2860,7 @@ pub(crate) mod tests {
 
     #[test]
     fn many_apps_get_smaller_icons_and_only_then_a_list() {
-        let fits = |apps, wide, scale| fits(apps, wide - 24, 0.84, scale);
+        let fits = |apps, wide, scale| fits(apps, wide - 24, 0.84, scale, 52);
         assert_eq!([78, 52, 39, 32].map(gap), [18, 12, 9, 7], "the gaps shrink with the icons");
         assert_eq!(fits(20, 2560, 1.0), (52, 20));
         assert_eq!(fits(13, 1080, 1.0), (52, 13));

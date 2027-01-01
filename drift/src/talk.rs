@@ -47,6 +47,7 @@ pub struct View {
     pub paused: bool,
     pub battery_pause: bool,
     pub autostart: bool,
+    pub lock: LockScreen,
     pub widgets: Widgets,
     /// Added places to search in. Wikimedia Commons is always there and needs no key.
     pub sources: Vec<Place>,
@@ -59,6 +60,20 @@ pub struct View {
     pub changes: Vec<String>,
     /// The file of Ridgeline's picture for the time of day.
     pub ridgeline: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LockScreen {
+    pub on: bool,
+    /// A picture from Drift is there, also when this is off again.
+    pub changed: bool,
+    /// The picture from before Drift can go back.
+    pub old: bool,
+    /// Windows changes the picture by itself, or did so before Drift.
+    pub turns: bool,
+    /// Why the last picture is not there.
+    pub problem: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -98,6 +113,12 @@ pub enum Ask {
     Pause { on: bool },
     BatteryPause { on: bool },
     Autostart { on: bool },
+    /// A still picture of the main screen's wallpaper on the lock screen. Answer: when it is there.
+    LockScreen { on: bool },
+    /// Puts the picture from before Drift back, and switches it off.
+    LockBack,
+    /// Opens the page of Windows for the lock screen.
+    LockSettings,
     Widgets { widgets: Widgets },
     /// Tries it with a real search first. `id`: pixabay, or empty for an address of one's own.
     AddSource { id: String, address: String, key: String },

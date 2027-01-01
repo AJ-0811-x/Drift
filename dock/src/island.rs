@@ -63,6 +63,9 @@ pub fn run(dock: u32) -> bool {
         return true;
     }
     let Ok(island) = Island::start(shows, test_dir().is_some()) else { return false };
+    if test_dir().is_none() {
+        island.version(env!("CARGO_PKG_VERSION"));
+    }
     unsafe {
         let class = class();
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), lpszClassName: class.as_ptr(), ..std::mem::zeroed() });

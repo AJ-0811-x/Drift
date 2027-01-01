@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARE
 
 // All sizes for a screen at 100 %.
 const HIGH: f32 = 44.0;
-pub const OVER: f32 = 72.0; // room above it in the picture, for the name of a part, also when that comes above a dock beside the piece
+pub const OVER: f32 = 92.0; // room above it in the picture, for the name of a part, also when that comes above a dock with the largest icons
 const ROUND: f32 = 16.0;
 pub const AWAY: f32 = 12.0; // from the right edge of the screen, and from the dock
 const NAMES: f32 = 42.0; // more room above a dock that has the piece above it: there come the names of its icons
@@ -461,7 +461,7 @@ mod tests {
         let longest = Signs { net: Net::Mobile(4), sound: Some((100, false)), battery: Some((100, true)), day, ..warm(Some(100), 100) };
         let (mut right_of_it, mut above_it) = (0, 0);
         for (scale, signs) in [1.0, 1.25, 1.5, 1.75, 2.0].into_iter().flat_map(|scale| [(scale, longest.clone()), (scale, warm(Some(62), 28))]) {
-            for (s, icon) in [(2560, 1440), (1080, 1920)].into_iter().flat_map(|(w, h)| [ICON, SMALLEST].map(|icon| (Screen { scale, ..screen(w, h) }, icon))) {
+            for (s, icon) in [(2560, 1440), (1080, 1920)].into_iter().flat_map(|(w, h)| [72.0, ICON, SMALLEST].map(|icon| (Screen { scale, ..screen(w, h) }, icon))) {
                 let top = s.area[3] - s.px(LIFT) - s.px(PAD) - s.px(icon) - s.px(FEET);
                 let left = Spots::new(&s, &widths(&s, &words(&s, Parts::default(), &signs)), [0, top, 0]).left;
                 // As near as the dock can come to the piece, and one pixel nearer: then the piece stands above it.

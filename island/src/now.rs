@@ -254,6 +254,29 @@ pub struct Uses {
     pub camera: Option<String>,
 }
 
+/// Messages that wait in one program.
+#[derive(Clone)]
+pub struct Waiting {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<Arc<Picture>>,
+    pub number: u32,
+}
+
+impl PartialEq for Waiting {
+    fn eq(&self, other: &Waiting) -> bool {
+        (&self.id, &self.name, self.number) == (&other.id, &other.name, other.number)
+    }
+}
+
+/// A message that has just come: from which program, where, and the first name of whom. Never what it says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arrived {
+    pub id: String,
+    pub place: String,
+    pub from: String,
+}
+
 /// What shows only for a moment.
 #[derive(Clone, Debug, PartialEq)]
 pub enum News {
@@ -272,6 +295,9 @@ pub enum News {
     Finished(String),
     /// Claude waits for the person.
     Asks(String),
+    Message(Arrived),
+    /// A newer version of Drift Taskbar is out.
+    Version(String),
 }
 
 #[derive(Default)]
@@ -290,6 +316,7 @@ pub struct Now {
     pub copying: Option<Copying>,
     pub music: Option<Music>,
     pub uses: Uses,
+    pub messages: Vec<Waiting>,
     pub news: Option<News>,
     /// Degrees of the processor, and when the dock told them.
     pub heat: Option<(u8, u64)>,
@@ -334,6 +361,7 @@ impl Now {
             (Thing::Copying, self.copying.is_some()),
             (Thing::Music, self.music.as_ref().is_some_and(|m| m.playing || self.time < m.paused + PAUSED)),
             (Thing::Privacy, self.uses != Uses::default()),
+            (Thing::Messages, !self.messages.is_empty()),
         ];
         all.into_iter().filter(|(_, on)| *on).map(|(thing, _)| thing).collect()
     }
@@ -372,7 +400,7 @@ impl Now {
         let minute = MINUTE - self.time % MINUTE;
         match form {
             Form::Small(main, beside) => {
-                let clock = matches!(main, Thing::Music | Thing::Privacy).then_some(minute);
+                let clock = matches!(main, Thing::Music | Thing::Privacy | Thing::Messages).then_some(minute);
                 second(main, false, true).into_iter().chain(beside.and_then(|t| second(t, false, false))).chain(clock).min()
             }
             Form::Tools => second(Thing::Timer, true, true).into_iter().chain([minute]).min(),
@@ -408,6 +436,14 @@ pub fn cover() -> Picture {
     p
 }
 
+fn messages() -> Vec<Waiting> {
+    [("a", "Team", 3, 0xff8e_5bd6), ("b", "Letters", 1, 0xff3f_7ee8)].map(|(id, name, number, colour)| {
+        let mut icon = Picture::new(64, 64);
+        icon.round_box([0.0, 0.0, 64.0, 64.0], 16.0, colour);
+        Waiting { id: id.into(), name: name.into(), icon: Some(Arc::new(icon)), number }
+    }).into()
+}
+
 /// Invented content, so everything can be seen without waiting for it. All names in it are invented.
 pub fn invent(core: &mut Core, what: &str) {
     let (time, n) = (drift_common::now(), &mut core.now);
@@ -435,6 +471,12 @@ pub fn invent(core: &mut Core, what: &str) {
             core.news(News::Asks("Drift".into()))
         }
         "buttons" => n.own = crate::own::invented(number.unwrap_or(6) as usize),
+        "messages" => n.messages = messages(),
+        "message" => {
+            n.messages = messages();
+            core.news(News::Message(Arrived { id: "a".into(), place: "#harbour".into(), from: "Mina".into() }))
+        }
+        "version" => core.news(News::Version("1.3.0".into())),
         "week" => n.week = Some((number.unwrap_or(85) as u8, u64::MAX)),
         "team" => n.team = Some(crate::claude::made_up(time)),
         "heat" => n.heat = Some((number.unwrap_or(54) as u8, time)),

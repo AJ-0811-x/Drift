@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::{w, Error, Result, HSTRING, PWSTR},
+    core::{w, Error, Result, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::{ERROR_CANCELLED, E_FAIL, FILETIME, SYSTEMTIME},
         Networking::WinHttp::*,
@@ -140,10 +140,15 @@ impl Drop for Web {
 
 /// Reads one calendar, only from the address that the person gave. Nothing about the person is sent.
 fn fetch(link: &str) -> Result<Vec<u8>> {
+    get(w!("calendar/1.0"), link)
+}
+
+/// `who` is the name of the program that asks.
+pub(super) fn get(who: PCWSTR, link: &str) -> Result<Vec<u8>> {
     let (server, port, path) = address(link).ok_or(Error::from_hresult(E_FAIL))?;
     let began = Instant::now();
     unsafe {
-        let session = Web::new(WinHttpOpen(w!("calendar/1.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
+        let session = Web::new(WinHttpOpen(who, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 20_000)?;
         let server = Web::new(WinHttpConnect(session.0, &HSTRING::from(server), port, 0))?;
         let ask = Web::new(WinHttpOpenRequest(server.0, w!("GET"), &HSTRING::from(path), None, None, null(), WINHTTP_FLAG_SECURE))?;

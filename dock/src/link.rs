@@ -2,6 +2,7 @@
 //! reads what is true from the files of the dock, and tells the dock with messages what the person wants. Only the dock changes Windows.
 use crate::{
     app::{self, send},
+    glass::size,
     open_process,
     settings::{save_shows, saved_shows, words},
     window::{self, Msg, Now, Tell, Window},
@@ -10,11 +11,12 @@ use drift_common::{
     changes::{listed, wide, Changes},
     data_dir, saved_problem, saved_trial, saved_wish, taskbar_window, test_dir, Request, Res, Wish, LOOKS,
 };
+use drift_island::Source;
 use drift_kit::{run, Options};
 use std::{
     path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -46,22 +48,40 @@ fn window() -> HWND {
 struct There {
     dir: PathBuf,
     changes: Changes,
+    /// The programs for the messages, and when they were read. That takes too long for every second.
+    senders: Mutex<Option<(Instant, Vec<Source>)>>,
 }
 
 impl There {
-    fn look(&self) -> Now {
+    /// Without `programs` it is quick: for the thread of the window.
+    fn look(&self, programs: bool) -> Now {
         let (trial, buttons) = (saved_trial(&self.dir), drift_island::own::saved(&self.dir));
+        let until = trial.as_ref().map(|t| app::clock(t.until));
+        let wish = trial.map_or_else(|| saved_wish(&self.dir), |t| t.wish);
+        let shows = saved_shows(&self.dir);
+        let asks = shows.on && shows.messages;
         Now {
-            until: trial.as_ref().map(|t| app::clock(t.until)),
-            wish: trial.map_or_else(|| saved_wish(&self.dir), |t| t.wish),
+            squeezed: wish.look == "glass" && size::squeezed(wish.parts.icon),
+            until,
+            wish,
             startup: self.changes.startup_on(),
             changed: listed(&self.dir.join("taskbar-changes.json")),
-            shows: saved_shows(&self.dir),
+            senders: (asks && programs).then(|| self.senders()),
+            reach: if asks { drift_island::reach() } else { Default::default() },
+            shows,
             calendars: drift_island::calendars(),
             lost: buttons.as_ref().err().copied(),
             buttons: buttons.unwrap_or_default(),
             dir: Some(self.dir.clone()),
         }
+    }
+
+    fn senders(&self) -> Vec<Source> {
+        let mut kept = self.senders.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(20)) {
+            *kept = Some((Instant::now(), drift_island::sources()));
+        }
+        kept.as_ref().map(|(_, all)| all.clone()).unwrap_or_default()
     }
 
     /// What the person chose in the menu near the clock, when it needs a question or did not work.
@@ -115,6 +135,10 @@ impl There {
                 app::recovery();
                 Ok(())
             }
+            Tell::Windows(page) => {
+                app::windows_page(page);
+                Ok(())
+            }
             Tell::Quit => done(send(app::QUIT, 0, 0, 10_000).map(|_| 1), "Drift Taskbar does not answer. Try again"),
         }
     }
@@ -139,11 +163,11 @@ pub fn open() -> bool {
     let options = Options {
         title: title().into(), size: (880.0, 660.0), min: (560.0, 480.0), icon: ICON, remember: Some(dir.join("taskbar-window.json")), taskbar: true, film: None, fetch: None,
     };
-    let there = Arc::new(There { dir, changes });
+    let there = Arc::new(There { dir, changes, senders: Mutex::default() });
     let desktop = std::env::temp_dir().join(format!("drift-taskbar-desktop{}.bmp", if test_dir().is_some() { "-test" } else { "" }));
     let photo_ = desktop.clone();
     let result = run(options, |win| {
-        let now = there.look();
+        let now = there.look(false);
         let (paper, out, eyes, mut last) = (win.sender(), win.sender(), there.clone(), now.clone());
         thread::spawn(move || {
             if photo(&photo_).is_some() {
@@ -160,7 +184,7 @@ pub fn open() -> bool {
             let many = 1 + !both[1].is_null() as u32;
             // Once a second: somebody can use the menu of the icon meanwhile, or a trial ends.
             while dock != 0 && matches!(unsafe { WaitForMultipleObjects(many, both.as_ptr(), 0, 1_000) }, WAIT_TIMEOUT | BELL) {
-                let now = eyes.look();
+                let now = eyes.look(true);
                 if now != last {
                     last = now.clone();
                     out.send(Msg::Now(Box::new(now)));
@@ -170,7 +194,7 @@ pub fn open() -> bool {
             out.send(Msg::Gone);
         });
         let hands = there.clone();
-        Window::new(Arc::new(move |tell| { let result = hands.tell(tell); (result, hands.look()) }), words, now)
+        Window::new(Arc::new(move |tell| { let result = hands.tell(tell); (result, hands.look(true)) }), words, now)
     });
     let _ = std::fs::remove_file(desktop);
     result.is_ok()

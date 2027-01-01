@@ -1,4 +1,5 @@
 //! The library: what is saved on disk and what is synced.
+use crate::old;
 use serde::{Deserialize, Serialize};
 pub use drift_common::now;
 use std::{
@@ -131,7 +132,7 @@ fn or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned +
 pub struct Library {
     /// Videos.
     pub items: Vec<Item>,
-    /// Still pictures. In a list of their own, because Drift 0.4.0 knows only videos and leaves this one alone.
+    /// Still pictures. In a list of their own, because Drift 0.4.0 knows only videos. It throws this one out when it saves, see `old`.
     pub stills: Vec<Item>,
     pub history: Vec<Played>,
     pub current: String,
@@ -148,6 +149,8 @@ pub struct Library {
     pub per_screen: bool,
     #[serde(deserialize_with = "widgets_or_default")]
     pub widgets: Widgets,
+    #[serde(deserialize_with = "or_default")]
+    pub lock: crate::app::lock::Lock,
     /// Screen key -> what it showed before, the newest first. Removing a wallpaper goes back to it.
     #[serde(deserialize_with = "or_default")]
     pub past: BTreeMap<String, Vec<String>>,
@@ -189,6 +192,7 @@ impl Default for Library {
             screens: BTreeMap::new(),
             per_screen: false,
             widgets: Widgets::default(),
+            lock: Default::default(),
             past: BTreeMap::new(),
             bin: vec![],
         }
@@ -213,7 +217,12 @@ impl Library {
             Err(e) => return Err(format!("Drift can't read its library. Restart the computer, then open Drift again. ({e})")),
         };
         match serde_json::from_slice(&text) {
-            Ok(lib) => Ok(lib),
+            Ok(mut lib) => {
+                if old::before_1_0(&text) {
+                    old::bring_back(&mut lib, path);
+                }
+                Ok(lib)
+            }
             Err(_) => {
                 // Keep a damaged file so nothing is lost for good, and never replace one that was kept before.
                 let name = |n: u32| path.with_extension(if n == 1 { "damaged.json".into() } else { format!("damaged-{n}.json") });
@@ -228,13 +237,15 @@ impl Library {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let tmp = path.with_extension("tmp");
         let text = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let write = || {
+        let write = || -> std::io::Result<()> {
             keep_the_old_one(path)?;
             let mut file = fs::File::create(&tmp)?;
             file.write_all(&text)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp, path)
+            fs::rename(&tmp, path)?;
+            old::keep(path);
+            Ok(())
         };
         let mut done = write();
         for _ in 0..10 {
@@ -251,7 +262,7 @@ impl Library {
     /// What other computers may get: not the screens and widgets of this one.
     pub fn shared(&self) -> Library {
         let own = Library::default();
-        Library { screens: own.screens, per_screen: own.per_screen, widgets: own.widgets, past: own.past, bin: own.bin, ..self.clone() }
+        Library { screens: own.screens, per_screen: own.per_screen, widgets: own.widgets, lock: own.lock, past: own.past, bin: own.bin, ..self.clone() }
     }
 
     /// Videos and pictures, without the removed ones.
@@ -434,7 +445,7 @@ fn keep_the_old_one(path: &Path) -> std::io::Result<()> {
     if copy.exists() || !path.exists() {
         return Ok(());
     }
-    if !fs::read(path)?.windows(8).any(|w| w == b"\"stills\"") {
+    if old::before_1_0(&fs::read(path)?) {
         let tmp = copy.with_extension("part");
         fs::copy(path, &tmp)?;
         fs::rename(tmp, copy)?;
@@ -617,8 +628,9 @@ mod tests {
         lib.was_on("left", "still-b");
         lib.bin.push(Played { id: "x".into(), at: 1 });
         lib.widgets.hidden = true;
+        lib.lock.on = true;
         let shared = lib.shared();
-        assert!(shared.screens.is_empty() && shared.past.is_empty() && shared.bin.is_empty() && !shared.per_screen && !shared.widgets.hidden);
+        assert!(shared.screens.is_empty() && shared.past.is_empty() && shared.bin.is_empty() && !shared.per_screen && !shared.widgets.hidden && !shared.lock.on);
         let mut other = Library::default();
         other.merge(shared);
         assert!(other.get("still-b").is_some() && other.get("a").is_some());

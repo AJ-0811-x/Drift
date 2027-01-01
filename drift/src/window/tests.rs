@@ -1,8 +1,9 @@
 //! A person in front of the window, with an invented background: they click what they see, and the background answers late, twice or not at all.
 use super::*;
 use crate::{
+    app::lock::REFUSED,
     store::{now, Played},
-    talk::{Monitor, Place as Source},
+    talk::{LockScreen, Monitor, Place as Source},
 };
 use kit::Page;
 use std::{path::PathBuf, sync::mpsc};
@@ -713,6 +714,58 @@ fn everything_that_can_be_pressed_has_a_name_and_a_key_of_its_own() {
             let scene = d.w.view(width, 700.0);
             check(&scene.body, &mut HashSet::new());
             scene.layers.iter().for_each(|l| check(&l.node, &mut HashSet::new()));
+        }
+    }
+}
+
+/// How the lock screen can be, and the pictures of it.
+fn locks() -> Vec<(&'static str, LockScreen)> {
+    let on = LockScreen { on: true, changed: true, old: true, ..Default::default() };
+    vec![
+        ("off", LockScreen::default()),
+        ("spotlight", LockScreen { turns: true, ..Default::default() }),
+        ("on", on.clone()),
+        ("stays", LockScreen { on: false, ..on.clone() }),
+        ("worst", LockScreen { turns: true, problem: REFUSED.into(), ..on }),
+    ]
+}
+
+#[test]
+fn the_lock_screen_says_what_it_does_and_what_went_wrong() {
+    let all = locks();
+    let of = |name: &str| {
+        let mut d = Desk::new(View { lock: all.iter().find(|l| l.0 == name).unwrap().1.clone(), ..home() });
+        d.click("Settings");
+        d
+    };
+    let mut d = of("off");
+    assert!(d.there("Use on lock screen") && !d.there("Put my old picture back") && !d.there("Open lock screen settings"));
+    let msg = d.see("lock on", |n| if let Kind::Switch { change, on } = &n.kind { Some(change(!on)) } else { None }).unwrap();
+    d.say(msg);
+    let q = d.one();
+    assert_eq!(q.ask, Ask::LockScreen { on: true });
+    assert!(d.w.view.lock.on, "the switch moves at once");
+    d.answer(q.number, false, REFUSED);
+    assert!(d.there(REFUSED));
+
+    let mut d = of("worst");
+    d.click("Open lock screen settings");
+    assert_eq!(d.one().ask, Ask::LockSettings);
+    d.click("Put my old picture back");
+    assert_eq!(d.one().ask, Ask::LockBack);
+    assert!(d.there("Putting it back") && !d.there("Put my old picture back"));
+}
+
+/// Pictures to look at: set DRIFT_SHOTS to a folder.
+#[test]
+fn pictures_of_the_lock_screen_switch() {
+    let Some(out) = std::env::var_os("DRIFT_SHOTS").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&out).unwrap();
+    for (name, lock) in locks() {
+        let mut d = Desk::new(View { lock, ..home() });
+        d.click("Settings");
+        for (width, height, scale, colours) in [(1200.0, 800.0, 1.0, kit::Colours::Dark), (1200.0, 800.0, 1.0, kit::Colours::Light), (820.0, 560.0, 1.5, kit::Colours::Dark), (820.0, 560.0, 1.5, kit::Colours::Contrast)] {
+            kit::shoot(&d.w, &out.join(format!("{name}-{width}-{}-{colours:?}.png", (scale * 100.0) as u32)), width, height, scale, colours, None).unwrap();
         }
     }
 }

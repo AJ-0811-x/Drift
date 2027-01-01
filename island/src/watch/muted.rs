@@ -286,9 +286,9 @@ impl Looker {
     /// Chrome and Edge make tabs narrower down to 32, and leave out the last ones only then. No name is read here.
     unsafe fn lists_all(&self, row: &IUIAutomationElement, window: HWND) -> Result<Option<bool>> {
         let found = row.FindAllBuildCache(TreeScope_Descendants, &self.tab, &self.areas)?;
-        let Some(last) = found.Length()?.checked_sub(1).filter(|last| *last >= 0) else { return Ok(None) };
-        let area = found.GetElement(last)?.CachedBoundingRectangle()?;
-        Ok(Some((area.right - area.left) * 96 > 33 * GetDpiForWindow(window) as i32))
+        // The narrowest: the one in front is wider, and can be the last that has room.
+        let wide = (0..found.Length()?).map(|i| found.GetElement(i)?.CachedBoundingRectangle().map(|a| a.right - a.left)).collect::<Result<Vec<_>>>()?;
+        Ok(wide.into_iter().min().map(|wide| wide * 96 > 33 * GetDpiForWindow(window) as i32))
     }
 
     /// The tab of the call in this browser window.

@@ -23,14 +23,18 @@ The wallpaper of Drift does not go away
 Drift still starts with the computer
    Open Settings > Apps > Startup and switch "Drift" off.
 
+The lock screen shows a picture from Drift
+   Open Settings > Personalization > Lock screen and choose another one. If
+   Windows changed the picture by itself before, choose that again there.
+
 You want the saved keys gone
    Open Control Panel > Credential Manager > Windows Credentials.
    Remove the entries with "Drift" in their name.
 
 You want your wallpapers and your library gone
    Quit Drift. Press Windows key + R, paste %LOCALAPPDATA%\app.drift.wallpaper
-   and press Enter. Delete the folders "videos", "pictures", "stills" and
-   "thumbs", and the files that start with "library" and "found".
+   and press Enter. Delete the folders "videos", "pictures", "stills",
+   "lock" and "thumbs", and the files that start with "library" and "found".
    This cannot be undone. The other files belong to Drift Taskbar, if you
    use it.
 
@@ -45,6 +49,8 @@ You want an older Drift back
 Everything Drift changes in Windows
 -----------------------------------
 - One startup entry named "Drift", only if you switched it on.
+- The picture on the lock screen, only if you switched that on. A copy of the
+  one from before is in the folder "lock", beside changes.json.
 - Your keys and the Google sign-in in Credential Manager, only if you added
   them.
 

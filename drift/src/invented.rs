@@ -1,7 +1,7 @@
 //! An invented computer for tests: two screens and an engine that only remembers what it should show. The real program uses it
 //! in a test profile with DRIFT_NO_SCREEN, so that everything but the pictures can be tried without the screen.
 use crate::{
-    app::{Walls, World},
+    app::{lock::Hand, Walls, World},
     load,
     talk::Res,
 };
@@ -24,6 +24,10 @@ pub struct Invented {
     pub walls: Mutex<Vec<Wall>>,
     /// The beginning of ids that cannot be played.
     pub broken: Mutex<HashSet<String>>,
+    /// What the lock screen shows, and if it takes no other picture.
+    pub lock: Mutex<(Vec<u8>, bool)>,
+    /// Windows changes the lock screen by itself.
+    pub turns: Mutex<bool>,
     /// Pages and files that were opened.
     pub opened: Mutex<Vec<String>>,
 }
@@ -31,15 +35,18 @@ pub struct Invented {
 /// The smallest thing that says it is a JPG.
 const PICTURE: &[u8] = b"\xFF\xD8\xFF\xE0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0\xFF\xD9";
 
+/// The lock screen before Drift.
+pub const OLD: &[u8] = b"\x89PNG the picture of the person";
+
 impl Invented {
     pub fn new() -> Arc<Invented> {
         let screens = vec![Screen { key: "wide".into(), at: [0, 0, 2560, 1440] }, Screen { key: "tall".into(), at: [2560, -304, 1080, 1920] }];
-        Arc::new(Invented { screens: Mutex::new(screens), ..Default::default() })
+        Arc::new(Invented { screens: Mutex::new(screens), lock: Mutex::new((OLD.into(), false)), ..Default::default() })
     }
 
     pub fn world(self: &Arc<Self>, commons: &str, quit: Box<dyn Fn() + Send + Sync>) -> World {
         let me = || self.clone();
-        let (a, b, c, d, e) = (me(), me(), me(), me(), me());
+        let (a, b, c, d, e, f, g, h) = (me(), me(), me(), me(), me(), me(), me(), me());
         World {
             screens: Box::new(move || a.screens.lock().unwrap().clone()),
             covered: Box::new(move |screens| screens.iter().map(|s| b.covered.lock().unwrap().contains(&s.key)).collect()),
@@ -47,6 +54,19 @@ impl Invented {
             start: Box::new(move |tell| Ok(d.clone().engine(tell))),
             still: Box::new(still),
             ridgeline: Box::new(|to, _, _, _| fs::write(to, PICTURE).map_err(|e| e.to_string())),
+            lock: Hand {
+                now: Box::new(move || Ok(f.lock.lock().unwrap().0.clone())),
+                // Like the real one: it shows a copy of its own. Only a picture that was there before comes back the same.
+                set: Box::new(move |file| {
+                    let (there, refuses) = &mut *g.lock.lock().unwrap();
+                    let new = fs::read(file).map_err(|e| e.to_string())?;
+                    if !*refuses {
+                        *there = if new == OLD { new } else { format!("copy of {}", file.display()).into() };
+                    }
+                    Ok(())
+                }),
+                turns: Box::new(move || *h.turns.lock().unwrap()),
+            },
             open: Box::new(move |what| {
                 e.opened.lock().unwrap().push(what.into());
                 Ok(())

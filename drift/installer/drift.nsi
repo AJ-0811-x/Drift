@@ -333,6 +333,10 @@ Section "Uninstall"
       DeleteRegValue HKCU "${RUN}" "Drift"
     ${EndIf}
   ${EndIf}
+  ; It is only still there when Windows did not take it.
+  ${If} ${FileExists} "${DATA}\lock\before.*"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Your old lock screen picture could not be put back. Choose one in Windows Settings. A copy of the old one is in this folder:$\r$\n$\r$\n${DATA}\lock" /SD IDOK
+  ${EndIf}
   ${If} $Library = 1
     !insertmacro Do '"$INSTDIR\${APP}" --delete-library'
     ${If} $7 != "0"

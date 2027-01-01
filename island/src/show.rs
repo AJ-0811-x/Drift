@@ -10,6 +10,8 @@ pub enum Thing {
     Music,
     /// The microphone or the camera is in use.
     Privacy,
+    /// Messages wait in programs the person chose.
+    Messages,
 }
 
 /// What is below the island.
@@ -83,11 +85,12 @@ fn beside(running: &[Thing]) -> Option<Thing> {
 /// The longest a pill with a cross waits for the mouse.
 const HELD: u64 = 30_000;
 
-/// What the readable piece says first, and what gets only a sign. Only a call goes before a question.
+/// What the readable piece says first, and what gets only a sign. Only a call goes before a question, and messages come last.
 fn bits(running: &[Thing], waiting: bool) -> Option<(Bit, Option<Bit>)> {
     let call = running.contains(&Thing::Call);
     // In a call the microphone is in use anyway, and its sign beside a crossed one would only confuse.
     let mut all: Vec<Bit> = running.iter().filter(|t| !(call && **t == Thing::Privacy)).map(|t| Bit::Runs(*t)).collect();
+    all.sort_by_key(|b| *b == Bit::Runs(Thing::Messages));
     if waiting {
         // Also when the person put something else above the call.
         all.sort_by_key(|b| *b != Bit::Runs(Thing::Call));
@@ -107,6 +110,8 @@ pub struct Show {
     holds: bool,
     /// Not longer than until then, also with a mouse that was left there.
     held_to: u64,
+    /// Over a title bar the readable piece says these news.
+    short: bool,
     /// What the mouse is on, and since when.
     on: On,
     since: u64,
@@ -137,13 +142,23 @@ impl Show {
     /// Nothing changes while the person has it open, so news are left out then.
     pub fn news(&mut self, now: u64, time: u64, about: Option<Thing>) {
         if self.open.is_none() && !self.tools {
-            (self.news, self.about, self.holds, self.held_to) = (now + time, about, false, now + HELD);
+            (self.news, self.about, self.holds, self.short, self.held_to) = (now + time, about, false, false, now + HELD);
         }
     }
 
     /// The news just told have a cross.
     pub fn hold(&mut self) {
         self.holds = true;
+    }
+
+    /// The news just told are for the readable piece, where there is one.
+    pub fn short(&mut self) {
+        self.short = true;
+    }
+
+    /// The news are still told.
+    pub fn tells(&self, now: u64) -> bool {
+        now < self.news
     }
 
     /// The person pressed the cross.
@@ -237,7 +252,7 @@ impl Show {
             _ if self.chart => Form::Chart,
             _ if self.tools => Form::Tools,
             _ if self.open.is_some() => self.open.map(Form::Large).unwrap_or_default(),
-            _ if now < self.news => Form::News,
+            _ if now < self.news && !(self.short && brief.is_some()) => Form::News,
             [] if self.clock => Form::Clock,
             _ if brief.is_some() => brief.map(|(first, second)| Form::Brief(first, second)).unwrap_or_default(),
             [] => Form::Line,
@@ -314,6 +329,18 @@ mod tests {
     }
 
     #[test]
+    fn over_a_title_bar_a_message_stays_in_the_readable_piece() {
+        let told = |details, below| {
+            let mut s = Show { details, ..Show::default() };
+            s.news(0, 5000, Some(Messages));
+            s.short();
+            (s.step(0, &[Messages], below), s.next(0), s.tells(4999), s.tells(5000))
+        };
+        assert_eq!(told(true, Bar), (Form::Brief(Bit::Runs(Messages), None), Some(5000), true, false));
+        assert_eq!((told(true, Free).0, told(false, Bar).0), (Form::News, Form::News));
+    }
+
+    #[test]
     fn it_opens_under_a_resting_mouse_and_closes_after_it_left() {
         let (mut s, all) = (Show::default(), [Music, Privacy]);
         s.step(0, &all, Free);
@@ -366,6 +393,8 @@ mod tests {
         assert_eq!((form(&[Call, Music], true), form(&[Music], true)), (Form::Brief(Bit::Runs(Call), Some(Bit::Needs)), Form::Brief(Bit::Needs, Some(Bit::Runs(Music)))));
 
         assert_eq!(form(&[Timer, Call], true), Form::Brief(Bit::Runs(Call), Some(Bit::Needs)), "also in an order of one's own");
+        assert_eq!(form(&[Messages, Timer], false), Form::Brief(Bit::Runs(Timer), Some(Bit::Runs(Messages))), "messages are always last");
+        assert_eq!(form(&[Messages], true), Form::Brief(Bit::Needs, Some(Bit::Runs(Messages))));
 
         let (mut s, all) = (show(false), [Timer, Music]);
         let rest = s.step(0, &all, Bar);

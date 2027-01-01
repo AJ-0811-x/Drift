@@ -4,14 +4,14 @@ use crate::{
     draw::Picture,
     face::{Act, Artist, Face, Press, BRIEF},
     ical::link,
-    now::{Call, News, Now, Timer, Times, Uses, HANGS},
+    now::{Arrived, Call, News, Now, Timer, Times, Uses, Waiting, HANGS},
     own::{self, Own},
     overlay::Overlay,
     place::{Hooks, Place},
     show::{Below, Form, On, Show, Thing},
     speak::{self, Said, SAID},
     stage::Stage,
-    watch::{choose_call_tab, deaf, in_browser, in_sight, meet, tidy, windows as open_windows, Battery, Ears, Microphone, Muted, Search, Seen, Tab, Watch},
+    watch::{choose_call_tab, deaf, in_browser, in_sight, meet, tidy, window_id, windows as open_windows, Battery, Ears, Microphone, Muted, Search, Seen, Tab, Watch, PAGE},
     Settings,
 };
 use drift_engine::Beat;
@@ -195,6 +195,19 @@ fn choose_tab(window: HWND, title: &str) -> Result<()> {
     }
 }
 
+/// To the window of a program. Without one the program starts, or opens its window again.
+fn show_program(id: String) {
+    std::thread::spawn(move || {
+        // A page installed as an app runs in the browser's own program. Only its window says who it is.
+        let page = id.contains("._crx_");
+        let all = open_windows(&|p| p.plays(&id));
+        match all.iter().find(|w| window_id(w.0) == id).or(all.first().filter(|_| !page)) {
+            Some((window, _)) => front(HWND(*window as _)),
+            None => open(format!(r"shell:AppsFolder\{id}")),
+        }
+    });
+}
+
 /// Opens a link in the browser of the person. A browser that starts can take a second, so not on this thread.
 fn open(link: String) {
     std::thread::spawn(move || unsafe {
@@ -279,6 +292,8 @@ pub struct Core {
     had: bool,
     /// The person was told that Windows does not let us look into a browser.
     refused: bool,
+    /// Some app uses the microphone: no message pops up.
+    talks: bool,
     /// The browser window that shows a page of Meet.
     meet: Option<(isize, Option<String>)>,
     /// Looks whether the person is muted in the app of the call.
@@ -344,20 +359,58 @@ impl Core {
     pub fn news(&mut self, news: News) {
         // Over a title bar everything goes quickly, because the person needs the place.
         let up = news == News::TimeUp;
-        // Claude's news have a cross, and stay their time also over a title bar.
-        let cross = matches!(news, News::Finished(_) | News::Asks(_));
+        // Claude's news and a new version have a cross, and stay their time also over a title bar.
+        let cross = matches!(news, News::Finished(_) | News::Asks(_) | News::Version(_));
+        let message = matches!(news, News::Message(_));
         let long = match news {
             News::TimeUp => TIME_UP,
-            News::Finished(_) | News::Own(..) => 5000,
-            News::Asks(_) => 8000,
+            News::Finished(_) | News::Own(..) | News::Message(_) => 5000,
+            News::Asks(_) | News::Version(_) => 8000,
             _ => NEWS,
         };
-        let time = if self.below != Below::Bar || cross { long } else { NEWS };
+        let time = if self.below != Below::Bar || cross || message { long } else { NEWS };
         (self.now.news, self.stale) = (Some(news), true);
-        self.show.news(self.ms(), time, up.then_some(Thing::Timer));
+        self.show.news(self.ms(), time, if message { Some(Thing::Messages) } else { up.then_some(Thing::Timer) });
         if cross {
             self.show.hold();
         }
+        if message {
+            self.show.short();
+        }
+    }
+
+    /// What waits in the programs the person chose, and what has just come.
+    pub fn messages(&mut self, all: Vec<Waiting>, came: Option<Arrived>) {
+        if self.watch.messages.is_none() && !self.test {
+            return; // switched off while this was on its way
+        }
+        // A button knows only its place, and another program may stand there now.
+        if matches!(self.held, Some(Act::Open(_))) && !all.iter().map(|m| &m.id).eq(self.now.messages.iter().map(|m| &m.id)) {
+            self.held = None;
+        }
+        (self.now.messages, self.stale) = (all, true);
+        // Who talks, or watches something over the whole screen, sees only the number. An end of a timer and Claude's news stay.
+        let busy = self.form == Form::News && matches!(self.now.news, Some(News::TimeUp | News::Finished(_) | News::Asks(_)));
+        if let Some(came) = came.filter(|_| !busy && !self.talks && !running(&self.now.call) && self.below != Below::Full) {
+            self.news(News::Message(came));
+        }
+    }
+
+    pub fn version(&mut self, own: &'static str) {
+        self.watch.own = own;
+        self.watch.set(&self.settings, &self.tell, self.test);
+    }
+
+    /// A newer version is out. False: not a quiet moment, ask again later.
+    pub fn newer(&mut self, version: String) -> bool {
+        if self.watch.versions.is_none() && !self.test {
+            return true; // switched off while this was on its way
+        }
+        let busy = self.talks || running(&self.now.call) || self.below == Below::Full || matches!(self.form, Form::News | Form::Large(_) | Form::Tools | Form::Chart);
+        if !busy {
+            self.news(News::Version(version));
+        }
+        !busy
     }
 
     fn ask_deaf(&mut self) {
@@ -392,8 +445,15 @@ impl Core {
         if !(s.on && s.call) {
             self.times = Times::default();
         }
+        if !(s.on && s.messages) || s.sources.is_empty() {
+            n.messages.clear();
+            if matches!(n.news, Some(News::Message(_))) {
+                n.news = None;
+                self.show.close();
+            }
+        }
         n.battery_first = s.clock_battery;
-        if !s.claude && matches!(n.news, Some(News::Finished(_) | News::Asks(_))) {
+        if !s.claude && matches!(n.news, Some(News::Finished(_) | News::Asks(_))) || !s.versions && matches!(n.news, Some(News::Version(_))) {
             n.news = None;
             self.show.close();
         }
@@ -439,6 +499,7 @@ impl Core {
             self.times.still(call, time);
         }
         let (uses, call, browsers) = self.watch.uses.as_ref().map(|u| u.read(self.settings.call, self.now.call.as_ref(), tab.as_ref())).unwrap_or_default();
+        self.talks = uses.microphone.is_some();
         self.maybe = self.settings.call && (uses.microphone.is_some() || !browsers.is_empty()) && call.is_none();
         // Who is muted in Meet uses no microphone. Then the page in front of the browser says it.
         self.meet = if self.test || !self.settings.call { None } else { meet() };
@@ -535,7 +596,18 @@ impl Core {
         let time = self.now.time;
         match (act, &mut self.now.timer) {
             (Act::End, _) => self.now.timer = None,
-            (Act::Close, _) => self.show.close(),
+            (Act::Close, _) => {
+                if let (Some(News::Version(version)), Some(versions)) = (&self.now.news, &self.watch.versions) {
+                    versions.hide(version.clone());
+                }
+                self.show.close();
+            }
+            (Act::Newest, _) => {
+                if !self.test {
+                    open(PAGE.into());
+                }
+                self.show.close();
+            }
             (Act::Pause, Some(t)) => match t.paused.take() {
                 Some(left) => t.end = time + left,
                 None => t.paused = Some(t.left(time)),
@@ -576,6 +648,25 @@ impl Core {
                 if let Some(music) = self.now.music.as_ref().filter(|_| !self.test) {
                     let (app, title) = (music.app.clone(), music.title.clone());
                     std::thread::spawn(move || go(&app, &title));
+                }
+            }
+            (Act::Open(at), _) => {
+                // Who goes there sees them. Some programs never take their notification back.
+                if (at as usize) < self.now.messages.len() {
+                    let id = self.now.messages.remove(at as usize).id;
+                    if let Some(messages) = &self.watch.messages {
+                        messages.clear(Some(id.clone()));
+                    }
+                    if !self.test {
+                        show_program(id);
+                    }
+                }
+                self.show.close();
+            }
+            (Act::Clear, _) => {
+                self.now.messages.clear();
+                if let Some(messages) = &self.watch.messages {
+                    messages.clear(None);
                 }
             }
             (Act::Window, _) => {
@@ -770,6 +861,10 @@ impl Core {
         let press = self.mouse.and_then(|at| self.button(at)).map(|act| (act, self.held == Some(act)));
         self.show.waiting = self.now.waiting;
         let form = self.show.step(ms, &running, self.below);
+        // The readable piece goes back to the number.
+        if matches!(form, Form::Brief(..)) && !self.show.tells(ms) && matches!(self.now.news, Some(News::Message(_))) {
+            (self.now.news, self.stale) = (None, true);
+        }
         let looks = matches!(form, Form::Tools | Form::Chart) && self.settings.claude && !self.test;
         if looks != self.looks.is_some() {
             self.looks = looks.then(|| claude::look(self.tell.clone()));
@@ -1032,6 +1127,7 @@ pub fn run(settings: Settings, test: bool, all: Sender<Change>, changes: Receive
         tab: None,
         had: false,
         refused: false,
+        talks: false,
         meet: None,
         button: None,
         tell: tell.clone(),
@@ -1243,6 +1339,71 @@ mod tests {
         assert!(!told(), "it runs again");
         std::thread::sleep(Duration::from_millis(1300));
         assert!(told() && ask(&island, |core| core.now.news == Some(News::TimeUp)), "the second end");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_message_does_not_push_away_the_end_of_a_timer() {
+        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+        island.invent("free");
+        let came = || Some(Arrived { id: "a".into(), place: "#harbour".into(), from: String::new() });
+        island.timer(1);
+        std::thread::sleep(Duration::from_millis(1500));
+        ask(&island, move |core| core.messages(vec![], came()));
+        assert!(ask(&island, |core| core.form == Form::News && core.now.news == Some(News::TimeUp)));
+        ask(&island, move |core| (core.show.close(), core.stale = true));
+        std::thread::sleep(Duration::from_millis(700));
+        ask(&island, move |core| core.messages(vec![], came()));
+        assert!(ask(&island, |core| matches!(core.now.news, Some(News::Message(_)))));
+    }
+
+    #[test]
+    #[ignore]
+    fn a_click_on_a_program_clears_its_number_and_leaves_the_others() {
+        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+        let waits = |id: &str| Waiting { id: id.into(), name: id.into(), icon: None, number: 2 };
+        let all = vec![waits("a"), waits("b")];
+        let left = ask(&island, move |core| {
+            core.messages(all, None);
+            core.act(Act::Open(0));
+            core.act(Act::Open(7)); // a picture can be older than the list
+            core.now.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>()
+        });
+        assert_eq!(left, ["b"]);
+        let held = |before: Vec<Waiting>, after: Vec<Waiting>| ask(&island, move |core| {
+            core.messages(before, None);
+            core.held = Some(Act::Open(0));
+            core.messages(after, None);
+            core.held.is_some()
+        });
+        assert!(held(vec![waits("b")], vec![Waiting { number: 3, ..waits("b") }]));
+        assert!(!held(vec![waits("b")], vec![waits("a"), waits("b")]), "another program stands there now");
+    }
+
+    /// A real message through Windows and its way to the pop-up. TRIAL = a program that sends one with the title "#demo"
+    /// by the sender ID and takes it away after 10 s. Only on a desktop that nobody sees.
+    #[test]
+    #[ignore]
+    fn a_message_pops_up_then_counts_then_goes_with_the_notification() {
+        let (Ok(trial), Ok(id)) = (std::env::var("TRIAL"), std::env::var("ID")) else { return println!("no TRIAL") };
+        let source = crate::Source { id, name: "Trial".into(), words: "other, DEMO".into() };
+        let island = Island::start(Settings { messages: true, sources: vec![source], music: false, copying: false, claude: false, ..Settings::default() }, false).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let start = Instant::now();
+        let mut sent = std::process::Command::new(trial).args(["try", "reg"]).env("TITLE", "#demo").env("HOLD", "10000").spawn().unwrap();
+        let (mut last, mut steps) = (None, vec![]);
+        while start.elapsed() < Duration::from_secs(20) {
+            let now = ask(&island, |core| (match &core.now.news { Some(News::Message(m)) if core.form == Form::News => Some((m.place.clone(), m.from.clone())), _ => None }, core.now.messages.iter().map(|m| m.number).sum::<u32>(), core.form));
+            if last.as_ref() != Some(&now) {
+                println!("{:5} ms {now:?}", start.elapsed().as_millis());
+                steps.push(now.clone());
+                last = Some(now);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        sent.wait().unwrap();
+        let up = Some(("#demo".to_owned(), String::new()));
+        assert_eq!(steps, [(None, 0, Form::Line), (up, 1, Form::News), (None, 1, Form::Small(Thing::Messages, None)), (None, 0, Form::Line)]);
     }
 }
 
