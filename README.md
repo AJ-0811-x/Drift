@@ -1,5 +1,7 @@
 # Drift and Drift Taskbar
 
+**[Download Drift for Windows 11](https://github.com/AJ-0811-x/Drift/releases/latest)** (wallpapers, 1 MB). The dock follows with version 1.1.
+
 Two small programs for Windows, written in Rust. Each one works without the other.
 
 - **Drift** puts videos and pictures on your desktop as a wallpaper, one for each screen if you like. It comes with "Ridgeline", mountains in mist whose light follows the clock.
@@ -100,7 +102,7 @@ To try a program without touching your real settings, set `DRIFT_DATA` to an emp
 
 ## What does not work yet
 
-- **There is no download yet.** The setup files come with version 1.1. Until then you have to build it yourself.
+- **The dock has no download yet.** Its setup file comes with version 1.1. Until then you have to build it yourself.
 - **The Windows key may stay pressed.** A click on the clock, Wi-Fi or sound in the dock presses it for you, and the dock does not check that it was let go. We saw a stuck key once and could not prove that this was the cause. If letters start to act as shortcuts, press the left Windows key once. Version 1.1 checks it.
 - **Free widgets on the desktop are half built.** `dock/src/desk` has their rules and drawing, but no window. They do nothing.
 - The dock has one widget, the temperatures. How to write another: `dock/src/widgets/README.md`.
