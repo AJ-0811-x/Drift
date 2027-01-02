@@ -9,7 +9,7 @@ fn versions() {
         let artist = Artist::new(scale).unwrap();
         let px = |v: f32| artist.px(v);
         let pill = |version: &str, press| state(&artist, &Now { news: Some(News::Version(version.into())), ..full() }, Form::News, press);
-        let list = [pill("1.3.0", None), pill("1.3.0", Some((Act::Close, false))), pill("999.999.999", None), state(&artist, &Now { news: Some(News::Finished("Drift".into())), ..full() }, Form::News, None)];
+        let list = [pill("1.3.0", None), pill("1.3.0", Some((Act::Close, false))), pill("999.999.999", None)];
         let mut all = Picture::new(px(600.0), px(230.0));
         for (half, ground) in [0xffe9_eef5, 0xff25_2f42].into_iter().enumerate() {
             let x = half as f32 * 300.0;

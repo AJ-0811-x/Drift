@@ -28,8 +28,16 @@ pub(super) enum Near {
     Corner,
     /// In the middle of the screen's width, above the dock.
     Middle,
+    /// In the middle of the screen.
+    Centre,
     /// Beside a free widget.
     Beside([i32; 4]),
+    /// In the middle of this place: a line about the widget that stood there.
+    On([i32; 4]),
+    /// A menu, where the mouse was clicked.
+    At([i32; 2]),
+    /// The menu of a number in the bar: it ends above the bar, so that a second click never meets one of its rows.
+    Above([i32; 2]),
 }
 
 impl Stand {
@@ -62,7 +70,7 @@ pub(super) struct Panel {
     pub(super) leaving: bool,
     /// From gone (0) to there (1).
     fade: Move,
-    /// The lower edge, on its way when the place at rest changes.
+    /// The lower edge, on its way when the place at rest changes. Beside a free widget the upper one, as lists open downwards there.
     lift: Move,
     /// The right edge, in the same way beside a free widget.
     side: Move,
@@ -122,6 +130,7 @@ impl Dock {
         if let Some(fading) = self.list.take().and_then(List::dismiss) {
             self.aside = Some(fading);
         }
+        self.close_cards();
     }
 
     /// Takes a panel that is not pinned back as the open one.
@@ -153,7 +162,21 @@ impl List {
         let mut area = match stand.near {
             Near::Corner => List::area(&s, [s.area[2], 0, stand.below], goal),
             Near::Middle => List::area(&s, [s.area[0], s.area[2] - s.area[0], stand.below], goal),
+            Near::Centre => {
+                let [x, y, w, h] = List::area(&s, [s.area[0], s.area[2] - s.area[0], stand.below], goal);
+                [x, y.min((s.area[1] + s.area[3] - h) / 2), w, h]
+            }
             Near::Beside(at) => return Some(free::beside(&s, at, goal)),
+            Near::On([x, y, w, h]) => {
+                let ([left, top, wide, high], edge) = (s.area, s.px(8.0));
+                let within = |at: i32, from: i32, room: i32| at.min(from + room - edge).max(from + edge);
+                return Some([within(x + (w - goal[0]) / 2, left, wide - goal[0]), within(y + (h - goal[1]) / 2, top, high - goal[1]), goal[0], goal[1]]);
+            }
+            Near::At(at) => return Some(free::under(&s, at, goal)),
+            Near::Above(at) => {
+                let [x, _, w, h] = free::under(&s, at, goal);
+                return Some([x, (at[1] - s.px(8.0) - h).max(s.area[1]), w, h]);
+            }
         };
         if area[0] < stand.right {
             area[1] = area[1].min(stand.top - s.px(10.0) - area[3]);
@@ -169,22 +192,29 @@ impl List {
     }
 
     pub(super) fn panel(dock: &Dock, widget: Instance) -> Option<List> {
-        List::panel_at(dock.stand(), dock.moves, widget)
+        List::panel_at(dock.stand(), dock.moves, widget, false)
     }
 
-    pub(super) fn panel_at(stand: Stand, moves: bool, widget: Instance) -> Option<List> {
+    /// `private`: others do not see it while the screen is shared. None when Windows refuses that.
+    pub(super) fn panel_at(stand: Stand, moves: bool, widget: Instance, private: bool) -> Option<List> {
         let now = stage::now();
         let area = List::place(&stand, &widget)?;
         let mut fade = Move::new_at(0.0, now);
         aim(&mut fade, 1.0, OPENS, moves, now);
-        let list = List::empty(stand.screen, area, theme("SystemUsesLightTheme"));
+        let list = List::empty(stand.screen, area, theme("SystemUsesLightTheme"), widget.round());
+        // Before anything is drawn in it.
+        for w in list.layer.glass.iter().map(|g| g.window).chain([list.layer.over]).filter(|_| private) {
+            if !super::free::hide(w, true) {
+                return None;
+            }
+        }
         let panel = Panel {
             stand,
             moves,
             pinned: false,
             leaving: false,
             fade,
-            lift: Move::new_at((area[1] + area[3]) as f32, now),
+            lift: Move::new_at((area[1] + if matches!(stand.near, Near::Beside(_)) { 0 } else { area[3] }) as f32, now),
             side: Move::new_at((area[0] + area[2]) as f32, now),
             picture: Picture::new(0, 0),
             drawn: false,
@@ -218,8 +248,15 @@ impl List {
     }
 
     pub(super) fn renew(&mut self, stand: Stand, moves: bool) {
-        if let Some(p) = &mut self.panel {
+        if let Some(p) = self.panel.as_mut().filter(|p| !matches!(p.stand.near, Near::On(_))) {
             (p.stand, p.moves) = (stand, moves);
+        }
+    }
+
+    /// A panel beside a free widget goes where that goes.
+    pub(super) fn follow(&mut self, at: [i32; 4], moves: bool) {
+        if let Some(p) = self.panel.as_mut().filter(|p| matches!(p.stand.near, Near::Beside(_))) {
+            (p.stand, p.moves) = (Stand::free(p.stand.screen, Near::Beside(at)), moves);
         }
     }
 
@@ -307,10 +344,11 @@ impl List {
         let s = self.screen;
         let (p, widget) = (self.panel.as_mut()?, self.widget.as_ref()?);
         let (rest, size) = (List::rest(&p.stand, widget)?, widget.size(&s).ok()?);
-        aim(&mut p.lift, (rest[1] + rest[3]) as f32, GLIDES, p.moves, now);
-        aim(&mut p.side, (rest[0] + rest[2]) as f32, GLIDES, p.moves && matches!(p.stand.near, Near::Beside(_)), now);
-        let [low, right] = [&p.lift, &p.side].map(|m| m.look_at(now)[0].round() as i32);
-        self.area = [right - size[0], (low - size[1]).max(s.area[1]), size[0], size[1]];
+        let beside = matches!(p.stand.near, Near::Beside(_));
+        aim(&mut p.lift, (rest[1] + if beside { 0 } else { rest[3] }) as f32, GLIDES, p.moves, now);
+        aim(&mut p.side, (rest[0] + rest[2]) as f32, GLIDES, p.moves && beside, now);
+        let [edge, right] = [&p.lift, &p.side].map(|m| m.look_at(now)[0].round() as i32);
+        self.area = [right - size[0], (edge - if beside { 0 } else { size[1] }).max(s.area[1]), size[0], size[1]];
         Some((size, rest))
     }
 
@@ -334,12 +372,17 @@ impl List {
         let mut old = None;
         if has[0] < need[0] || has[1] < need[1] || size == goal && has != size {
             let want = if size == goal { size } else { need };
+            let round = self.widget.as_ref().map_or(14.0, Instance::round);
             if self.layer.glass.as_ref().is_none_or(|g| g.size[0] < want[0] || g.size[1] < want[1]) {
-                let new = List::glass(&s, [self.area[0], self.area[1], want[0], want[1]], light);
+                let new = List::glass(&s, [self.area[0], self.area[1], want[0], want[1]], light, round);
+                // New glass is a new window, and others must not see that one either.
+                if super::previews::hides(self.layer.over as isize) {
+                    let _ = new.as_ref().map(|g| super::free::hide(g.window, true));
+                }
                 old = std::mem::replace(&mut self.layer.glass, new);
                 p.drawn = true;
             }
-            self.frame = List::shadow(&s, want, light, self.layer.glass.is_some());
+            self.frame = List::shadow(&s, want, light, self.layer.glass.is_some(), round);
             draw = true;
         }
         if draw {
@@ -441,6 +484,15 @@ pub(super) fn press(aside: &mut Option<List>, message: u32, at: [i32; 2]) {
     }
 }
 
+/// The wheel over the panel in `aside`.
+pub(super) fn wheel(aside: &mut Option<List>, (window, by): (isize, i32)) {
+    let Some(list) = aside.as_mut().filter(|l| !l.leaving() && l.layer.over as isize == window) else { return };
+    let Some(want) = list.widget.as_mut().map(|w| w.wheel(by, stage::now())) else { return };
+    if !list.obey(want) {
+        *aside = None;
+    }
+}
+
 /// One step of the panel in `aside`.
 pub(super) fn turn(aside: &mut Option<List>, mouse: Option<[i32; 2]>, signs: &Signs, now: Instant, moves: bool, busy: &mut bool) {
     let Some(list) = aside else { return };
@@ -518,14 +570,19 @@ pub(super) mod tests {
     impl Rig {
         pub(in crate::glass) fn new(scale: f32, moves: bool) -> Rig {
             static HELD: OnceLock<bool> = OnceLock::new();
-            HELD.get_or_init(|| unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() }.is_ok());
+            HELD.get_or_init(|| unsafe {
+                // On a busy computer a test does not ask for news for 5 seconds. Windows would put a picture of its own in front of its windows,
+                // and bring them back later, also those that were minimized.
+                windows_sys::Win32::UI::WindowsAndMessaging::DisableProcessWindowsGhosting();
+                windows::Win32::System::Com::CoIncrementMTAUsage().is_ok()
+            });
             let s = [([20000, 20000, 22560, 21440], 1), ([22560, 19696, 23640, 21616], 2)].map(|(area, id)| Screen { id, area, scale });
             let start = Instant::now();
             script(|script| {
-                *script = Script { now: Some(start), mouse: Some([0, 0]), keys: Some(vec![]), front: Some(1), captured: Some(0), screens: Some(s.to_vec()), full: Some(vec![]), cover: Some(vec![]), animations: Some(moves), signs: Some(warm(false)) };
+                *script = Script { now: Some(start), mouse: Some([0, 0]), keys: Some(vec![]), front: Some(1), captured: Some(0), screens: Some(s.to_vec()), full: Some(vec![]), cover: Some(vec![]), game: None, filling: None, titled: None, games: None, animations: Some(moves), signs: Some(warm(false)) };
             });
             invented::open(&[("App", 101, 1)]);
-            let glass = Glass { apps: invented::apps(&["App"]), docks: vec![], aside: None, ear: window(0, [0; 4], "Drift ear"), beat: Beat::default(), start, later: 0, always: false, parts: Parts::default(), reader: Reader::new(), heat: None, visit: None, panel: tray::Forgotten::default(), free: free::Free::new(None), trying: Default::default() };
+            let glass = Glass { apps: invented::apps(&["App"]), docks: vec![], aside: None, ear: window(0, [0; 4], "Drift ear"), beat: Beat::default(), start, later: 0, pressed: None, always: false, parts: Parts::default(), reader: Reader::new(), heat: None, visit: None, panel: tray::Forgotten::default(), free: free::Free::new(None), trying: Default::default() };
             Rig { glass, start, at: 0, s }
         }
 
@@ -556,14 +613,26 @@ pub(super) mod tests {
             (status.window() as HWND, [x + w / 2, top + 20])
         }
 
+        /// The mouse goes there, and Windows would give a click to this window.
+        pub(in crate::glass) fn point(&mut self, w: HWND, at: [i32; 2]) {
+            self.step(0, at);
+            crate::glass::hits::lands(w, at);
+        }
+
         pub(in crate::glass) fn click(&mut self, w: HWND, at: [i32; 2]) {
-            script(|script| script.mouse = Some(at));
+            self.point(w, at);
+            self.late(w, at);
+        }
+
+        /// A press that Windows gave to this window before it changed, or one that ends beside it.
+        pub(in crate::glass) fn late(&mut self, w: HWND, at: [i32; 2]) {
+            self.step(0, at);
             unsafe { (SendMessageW(w, WM_LBUTTONDOWN, 0, 0), SendMessageW(w, WM_LBUTTONUP, 0, 0)) };
             self.step(0, at);
         }
 
         pub(in crate::glass) fn right_click(&mut self, w: HWND, at: [i32; 2]) {
-            script(|script| script.mouse = Some(at));
+            self.point(w, at);
             unsafe { (SendMessageW(w, WM_RBUTTONDOWN, 0, 0), SendMessageW(w, WM_RBUTTONUP, 0, 0)) };
             self.step(0, at);
         }
@@ -571,14 +640,6 @@ pub(super) mod tests {
         /// The menu of the status piece.
         fn menu(&self) -> Option<&List> {
             self.glass.docks.iter().find_map(|d| d.list.as_ref().filter(|l| l.of_widgets()))
-        }
-
-        /// What it says about its first widget, and a click on that row.
-        fn first(&mut self) -> String {
-            let l = self.menu().expect("the menu");
-            let (w, at, text) = (l.layer.over, [l.area[0] + 40, l.area[1] + l.places[0][0] + l.places[0][1] / 2], l.texts[0].clone());
-            self.click(w, at);
-            text
         }
 
         fn press_chip(&mut self, n: usize) {
@@ -606,12 +667,12 @@ pub(super) mod tests {
 
         fn pin_at(&self) -> [i32; 2] {
             let l = self.panel();
-            [l.area[0] + l.screen.px(20.0), l.area[1] + l.screen.px(18.0) + l.low()]
+            [l.area[0] + l.area[2] - l.screen.px(22.0), l.area[1] + l.area[3] - l.screen.px(22.0) + l.low()]
         }
 
         fn more_at(&self) -> [i32; 2] {
             let l = self.panel();
-            [l.area[0] + l.area[2] - l.screen.px(20.0), l.area[1] + l.area[3] - l.screen.px(15.0) + l.low()]
+            [l.area[0] + l.area[2] - l.screen.px(60.0), l.area[1] + l.area[3] - l.screen.px(22.0) + l.low()]
         }
 
         /// The pin or the button for more.
@@ -657,6 +718,9 @@ pub(super) mod tests {
     fn through(w: HWND) -> bool {
         unsafe { GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TRANSPARENT as isize != 0 }
     }
+
+    /// The dock's own menu.
+    const OWN: [&str; 2] = ["Add widgets", "Settings"];
 
     fn pinned(moves: bool) -> (Rig, HWND) {
         let mut rig = Rig::new(1.0, moves);
@@ -855,25 +919,50 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_window_list_of_the_dock_is_above_the_pinned_panel_and_keeps_the_mouse() {
+    fn the_windows_of_an_app_are_above_the_pinned_panel_and_keep_the_mouse() {
+        for cards in [true, false] {
+            above_the_pinned_panel(cards);
+        }
+    }
+
+    /// Live pictures of the windows, or the list of their names.
+    fn above_the_pinned_panel(cards: bool) {
         let mut rig = Rig::new(1.0, false);
         rig.glass.apps = crowd(18);
         // Every app has six windows: a click on one brings a list that is high enough to reach down to the panel.
         let names: Vec<String> = (1..=18).map(|n| format!("App number {n}")).collect();
         invented::open(&(0..108).map(|n| (names[n / 6].as_str(), 100 + n as isize, 2)).collect::<Vec<_>>());
-        let panel = rig.open(1);
+        // From above: on this full, narrow dock an icon that has grown under the mouse reaches up over the chip.
+        let (chip, at) = rig.chip(1);
+        let away = rig.away(1);
+        rig.run(300, away);
+        rig.click(chip, at);
+        rig.run(300, away);
+        let panel = rig.panel().layer.over;
         rig.button(true);
         rig.chip(1);
         let dock = &rig.glass.docks[0];
-        let ([left, wide], over, y) = (dock.seen.spots.items[dock.seen.spots.items.len() - 3].map(|v| v as i32), dock.base.layer.over, dock.top() + rig.s[1].px(30.0));
+        let i = dock.items.len() - 3;
+        let ([left, wide], over, y) = (dock.seen.spots.items[i].map(|v| v as i32), dock.base.layer.over, dock.top() + rig.s[1].px(30.0));
         script(|s| s.mouse = Some([left + wide / 2, y]));
-        unsafe { (SendMessageW(over, WM_LBUTTONDOWN, 1, 0), SendMessageW(over, WM_LBUTTONUP, 0, 0)) };
+        if cards {
+            unsafe { (SendMessageW(over, WM_LBUTTONDOWN, 1, 0), SendMessageW(over, WM_LBUTTONUP, 0, 0)) };
+        } else {
+            let rows = dock.items[i].list();
+            rig.glass.docks[0].show_list(Some(i), rows);
+        }
         rig.step(10, [left + wide / 2, y]);
         let above = |menu: HWND| std::iter::successors(Some(panel), |w| Some(unsafe { GetWindow(*w, GW_HWNDPREV) }).filter(|w| !w.is_null())).any(|w| w == menu);
-        let menu = rig.glass.docks[0].list.as_ref().expect("a list of windows").layer.over;
+        let open = |rig: &Rig| {
+            let d = &rig.glass.docks[0];
+            let card = d.cards_shown();
+            card.or(d.list.as_ref().map(|l| (l.layer.over, l.area)))
+        };
+        let (menu, area) = open(&rig).expect("the windows");
+        assert_eq!(rig.glass.docks[0].cards_open(), cards);
         assert!(above(menu), "as it opens");
         // On the list and on the lower row of the panel beneath.
-        let ([mx, my, mw, mh], [x, y, w, h]) = (rig.glass.docks[0].list.as_ref().unwrap().area, rig.panel().area);
+        let ([mx, my, mw, mh], [x, y, w, h]) = (area, rig.panel().area);
         let both = [mx.max(x + 10) + 1, y + h - 15];
         assert!(both[0] < (mx + mw).min(x + w) && both[1] >= my && both[1] < my + mh, "they overlap: {:?} and {:?}", [mx, my, mw, mh], [x, y, w, h]);
         let picture = |rig: &Rig| rig.panel().panel.as_ref().unwrap().picture.px.clone();
@@ -886,11 +975,13 @@ pub(super) mod tests {
         assert!(rig.panel().area[3] < h && above(menu), "fewer rows");
         script(|s| (s.signs, s.animations) = (Some(warm(false)), Some(true)));
         rig.run(500, both);
-        rig.button(false);
+        // Sent by hand: the button lies under the list, and Windows gives a click there to the list.
+        let (under, more) = (rig.panel().layer.over, rig.more_at());
+        rig.late(under, more);
         rig.run(400, both);
         assert!(rig.panel().area[3] > h && above(menu), "glided");
         rig.keys(&[VK_ESCAPE]);
-        assert!(rig.glass.docks[0].list.is_none(), "the list is gone");
+        assert!(open(&rig).is_none(), "the list is gone");
         // There and away again: the button was pressed under the list, and only a look at the mouse takes that light back.
         let [x, y, _, h] = rig.panel().area;
         let row = [x + 20, y + h - 15];
@@ -936,7 +1027,7 @@ pub(super) mod tests {
                 script(|script| script.screens = Some(vec![s[1]]));
             }, false),
             (|rig| {
-                rig.glass.parts.heat = false;
+                rig.glass.chip(false);
                 script(|s| s.signs.as_mut().unwrap().heat = None);
             }, true),
         ];
@@ -1002,7 +1093,7 @@ pub(super) mod tests {
             script(|s| s.signs = Some(warm(true)));
             rig.run(500, at);
             assert!(rig.panel().layer.over == w && rig.panel().area[3] < high, "the new numbers are shown, away: {away}");
-            rig.glass.parts.heat = false;
+            rig.glass.chip(false);
             script(|s| s.signs.as_mut().unwrap().heat = None);
             rig.run(300, at);
             assert!(rig.all().is_empty() && !there(w), "switched off, away: {away}");
@@ -1030,7 +1121,7 @@ pub(super) mod tests {
         let w = rig.open(0);
         let (area, more) = (rig.panel().area, rig.more_at());
         rig.keys(&[VK_LBUTTON]);
-        rig.click(w, more);
+        rig.late(w, more);
         assert_eq!(rig.panel().area[2..], area[2..]);
         assert_eq!(rig.panel().widget.as_ref().unwrap().state()["open"], false);
     }
@@ -1074,7 +1165,7 @@ pub(super) mod tests {
                 assert!(!rig.step(10, rig.away(n)), "{at}: it came to rest");
                 let l = rig.panel();
                 let around = 2 * l.screen.px(30.0);
-                let exact = List::shadow(&l.screen, [l.area[2], l.area[3]], l.light, l.layer.glass.is_some());
+                let exact = List::shadow(&l.screen, [l.area[2], l.area[3]], l.light, l.layer.glass.is_some(), l.widget.as_ref().unwrap().round());
                 let used = cut(&l.frame, [l.area[2] + around, l.area[3] + around]);
                 assert!(used.w == exact.w && used.px == exact.px, "at rest the frame of this size");
             }
@@ -1137,10 +1228,15 @@ pub(super) mod tests {
         };
         let held = || unsafe { [GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS), windows().len() as u32] };
         (0..3).for_each(|_| round(&mut rig));
-        let before = held();
-        (0..100).for_each(|_| round(&mut rig));
-        let after = held();
-        assert!(before.iter().zip(after).all(|(b, a)| a < b + 15), "{before:?} and then {after:?}");
+        // Windows counts for the whole program, and the tests beside this one draw too. What a round leaves behind is there every time.
+        let quiet = (0..5).any(|_| {
+            let before = held();
+            (0..100).for_each(|_| round(&mut rig));
+            let after = held();
+            println!("{before:?} and then {after:?}");
+            before.iter().zip(after).all(|(b, a)| a < b + 15)
+        });
+        assert!(quiet, "every hundred rounds leave something behind");
         assert!(!windows().into_iter().any(|w| visible(w) && title(w).starts_with("Temperatures")));
     }
 
@@ -1201,41 +1297,18 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_menu_opens_a_widget_and_closes_it() {
+    fn the_menu_has_two_rows_and_leaves_a_pinned_panel_alone() {
         for moves in [true, false] {
             let mut rig = Rig::new(1.0, moves);
             let (w, at) = rig.chip(0);
             rig.right_click(w, at);
-            let rows: Vec<_> = rig.menu().expect("the menu").texts.clone();
-            assert_eq!(rows, ["Temperatures and use", "", "Add widgets", "Drift Taskbar settings"]);
+            assert_eq!(rig.menu().expect("the menu").texts, OWN);
             rig.right_click(w, at);
             assert!(rig.menu().is_none(), "a second click only closes it");
-            rig.right_click(w, at);
-            assert_eq!(rig.first(), "Temperatures and use");
-            assert!(rig.menu().is_none() && rig.panel().stays(), "it is open and pinned");
-            rig.leave();
-            assert!(rig.panel().stays(), "it stays without the dock");
+            let (mut rig, _) = pinned(moves);
             let (w, at) = rig.chip(0);
             rig.right_click(w, at);
-            assert!(rig.panel().stays(), "the menu leaves it alone");
-            assert_eq!(rig.first(), "Temperatures and use, open");
-            rig.run(600, at);
-            assert!(rig.all().is_empty(), "it is closed");
-        }
-    }
-
-    #[test]
-    fn the_menu_opens_a_widget_on_the_other_screen() {
-        let mut rig = Rig::new(1.0, true);
-        for n in [0, 1, 0] {
-            let (w, at) = rig.chip(n);
-            rig.right_click(w, at);
-            assert_eq!(rig.first(), "Temperatures and use", "screen {n}");
-            assert_eq!(rig.panel().screen.id, rig.s[n].id, "only the new one is there");
-            assert!(rig.panel().stays());
-            // So that the next look offers it there again.
-            let (aside, other) = (rig.glass.aside.as_ref().expect("the pinned one"), rig.s[1 - n].id);
-            assert_ne!(aside.screen.id, other);
+            assert!(rig.menu().is_some() && rig.panel().stays());
         }
     }
 
@@ -1282,7 +1355,7 @@ pub(super) mod tests {
             for x in places {
                 rig.right_click(w, [x, y]);
                 let l = rig.menu().unwrap_or_else(|| panic!("the menu at {x}, bare {bare}"));
-                assert_eq!(l.texts, ["Temperatures and use", "", "Add widgets", "Drift Taskbar settings"]);
+                assert_eq!(l.texts, OWN);
                 assert!(l.area[0] >= rig.s[0].area[0] && l.area[0] <= x && l.area[1] + l.area[3] <= y, "above that place: {:?}", l.area);
                 rig.right_click(w, [x, y]);
                 assert!(rig.menu().is_none(), "a second click only closes it");
@@ -1290,16 +1363,6 @@ pub(super) mod tests {
             rig.right_click(w, [places[0], y]);
             rig.right_click(w, [places[1], y]);
             assert!(rig.menu().is_some_and(|l| l.item != Some(0)), "at the other place at once");
-            assert_eq!(rig.first(), "Temperatures and use");
-            assert!(rig.panel().stays(), "it is open and pinned");
         }
-    }
-
-    #[test]
-    fn without_numbers_the_menu_still_leads_to_the_window() {
-        let mut rig = Rig::new(1.0, true);
-        rig.chip(0);
-        let rows = rig.glass.docks[0].widget_rows(&Signs::default());
-        assert!(matches!(&rows[..], [(_, Row::Add), (text, Row::Settings)] if text == "Drift Taskbar settings"));
     }
 }

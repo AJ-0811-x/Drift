@@ -1,18 +1,23 @@
 //! What a free widget looks like: the first chosen value big, the others quiet beside or below it. It is solid, because a wallpaper can have any colour.
+use super::{
+    piece::{self, Brief, Font, Ink, Pieces, Row, Side},
+    sign::Sign,
+    size::Step,
+};
+pub use super::size::{Size, SIZES};
 use crate::draw::{over, Picture, Words};
 use crate::heat::{self, Heat};
+use crate::look;
 use serde_json::{json, Value};
 
-const ROUND: f32 = 24.0;
-const PAD: f32 = 16.0;
-/// How wide the two sides of the medium one are, and where the right one begins.
-const LEFT: f32 = 136.0;
-const RIGHT: f32 = 176.0;
-const WIDE: f32 = 160.0;
-/// The columns of the large one: where its bars begin, how wide they are, and where the numbers and the use end.
-const BARS: [f32; 2] = [152.0, 72.0];
-const NUMBERS: f32 = 290.0;
-const FULL: f32 = 336.0;
+pub(super) const PAD: f32 = 16.0;
+/// How wide the left side of the medium one is, and where the right one begins. The same for the narrow list.
+const LEFT: f32 = 126.0;
+const RIGHT: f32 = 150.0;
+const LIST: [f32; 2] = [88.0, 120.0];
+/// Where the bars of the large one begin. Its numbers end this far from the right edge of the card.
+const BARS: f32 = 152.0;
+const NUMBERS: f32 = 62.0;
 /// Right of a chart, for the highest and the lowest number of the hour.
 const ENDS: f32 = 32.0;
 
@@ -66,6 +71,42 @@ impl Chosen {
             n @ 0..5 => heat::PARTS[n].0.into(),
             n @ 5..8 => SPOTS[n - 5].0.into(),
             n => format!("Free on {}", DRIVES[n - 8]),
+        }
+    }
+
+    /// Its names, the longest first, for where there is little room.
+    fn names(self) -> Vec<String> {
+        let short: &[&str] = match self.0 {
+            0 => &["CPU"],
+            1 => &["Graphics", "GPU"],
+            3 => &["RAM"],
+            4 => &["Board"],
+            5 => &["Hot spot"],
+            6 => &["GPU RAM"],
+            7 => &["SSD max", "SSD"],
+            8 => &["Drive C", "C:"],
+            9 => &["Drive D", "D:"],
+            _ => &[],
+        };
+        [self.name()].into_iter().chain(short.iter().map(|name| name.to_string())).collect()
+    }
+
+    /// The longest of its names that has this much room, in points.
+    fn called(self, font: Font, most: f32) -> String {
+        let mut names = self.names();
+        let n = names.iter().position(|name| font.wide(name) <= most).unwrap_or(names.len() - 1);
+        names.swap_remove(n)
+    }
+
+    /// Its number in the small layouts, and a word about it.
+    fn short(self, heat: &Heat) -> (String, Ink, String) {
+        let ink = |zone: usize| if zone > 0 { Ink::Zone(zone) } else { Ink::Text };
+        match self.now(heat) {
+            Now::Degrees(d, zone) => (format!("{d}°"), ink(zone), heat::ZONES[zone].into()),
+            Now::Use(u) => (format!("{u}%"), Ink::Text, self.word().into()),
+            Now::Free(gb, tight) => (room(gb).join(" "), ink(tight as usize), if tight { "Almost full" } else { "Free" }.into()),
+            Now::Nothing if !heat.told() && self.needs_degrees() => ("–°".into(), Ink::Soft, "HWiNFO is off".into()),
+            Now::Nothing => ("–".into(), Ink::Soft, "No reading".into()),
         }
     }
 
@@ -148,30 +189,6 @@ fn room(gb: u64) -> [String; 2] {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Size {
-    Small,
-    Medium,
-    Large,
-}
-
-pub const SIZES: [(Size, &str, &str); 3] = [(Size::Small, "S", "Small"), (Size::Medium, "M", "Medium"), (Size::Large, "L", "Large")];
-
-impl Size {
-    pub fn read(v: &Value) -> Option<Size> {
-        SIZES.into_iter().find(|(_, key, _)| *v == *key).map(|s| s.0)
-    }
-
-    pub fn key(self) -> &'static str {
-        SIZES[self as usize].1
-    }
-
-    /// Width and height in points. Two small ones and the gap are as wide as a medium one.
-    pub fn points(self) -> [f32; 2] {
-        [[168.0, 168.0], [352.0, 168.0], [352.0, 352.0]][self as usize]
-    }
-}
-
 /// What a widget shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
@@ -181,19 +198,7 @@ pub struct Tile {
     pub hour: bool,
 }
 
-struct Look {
-    solid: u32,
-    line: u32,
-    text: u32,
-    /// For what is less important.
-    soft: u32,
-    track: u32,
-    /// Cool, warm and too hot.
-    zones: [u32; 3],
-}
-
-const DARK: Look = Look { solid: 0xff1c_1d22, line: 0x29f4_f5f7, text: 0xfff4_f5f7, soft: 0xffa5_a8b1, track: 0xff68_6c78, zones: [0xff5a_a9ff, 0xffff_b340, 0xffff_6961] };
-const LIGHT: Look = Look { solid: 0xffff_ffff, line: 0x3317_181c, text: 0xff17_181c, soft: 0xff5f_636c, track: 0xffa9_aeb9, zones: [0xff17_69d6, 0xffa8_5a00, 0xffc9_281e] };
+pub(super) use look::{Solid as Look, SOLID_DARK as DARK, SOLID_LIGHT as LIGHT};
 
 impl Look {
     fn of(&self, zone: usize) -> u32 {
@@ -201,19 +206,38 @@ impl Look {
     }
 }
 
+/// How round the corners are. Small cards are less round, or their words would have no room.
+pub fn round(size: Size) -> f32 {
+    match size.step() {
+        Step::Mini | Step::Low | Step::Thin => look::SMALL,
+        _ => look::BIG,
+    }
+}
+
 /// The picture and its scale. Everything is told in points.
-struct Page {
-    p: Picture,
-    scale: f32,
+pub(super) struct Page {
+    pub p: Picture,
+    pub scale: f32,
 }
 
 impl Page {
-    fn px(&self, v: f32) -> i32 {
+    /// The empty card.
+    pub fn blank(size: Size, light: bool, scale: f32) -> (Page, &'static Look) {
+        let look = if light { &LIGHT } else { &DARK };
+        let [w, h] = size.points().map(|v| (v * scale).round() as i32);
+        let mut page = Page { p: Picture::new(w, h), scale };
+        let (thin, round) = ((scale.round() as i32).max(1), round(size) * scale);
+        page.p.round_box([0, 0, w, h], round, |_| over(look.solid, look.line, 1.0));
+        page.p.round_box([thin, thin, w - 2 * thin, h - 2 * thin], round - thin as f32, |_| look.solid);
+        (page, look)
+    }
+
+    pub fn px(&self, v: f32) -> i32 {
         (v * self.scale).round() as i32
     }
 
     /// Words in the middle of a line that begins at `y` and is `high`. Gives back where they end.
-    fn put(&mut self, w: &Words, x: i32, [y, high]: [f32; 2], colour: u32) -> i32 {
+    pub fn put(&mut self, w: &Words, x: i32, [y, high]: [f32; 2], colour: u32) -> i32 {
         let y = self.px(y) + (self.px(high) - w.h) / 2;
         w.draw(&mut self.p, x, y, colour);
         x + w.w
@@ -226,14 +250,14 @@ impl Page {
     }
 
     fn plain(&self, text: &str, most: i32) -> Words {
-        Words::new(text, 13.0 * self.scale, most)
+        Words::new(text, look::TEXT[0] * self.scale, most)
     }
 
     fn strong(&self, text: &str, most: i32) -> Words {
-        Words::strong(text, 13.0 * self.scale, most, false)
+        Words::strong(text, look::TEXT[0] * self.scale, most, false)
     }
 
-    fn bar(&mut self, at: [f32; 4], share: f32, look: &Look, colour: u32) {
+    pub fn bar(&mut self, at: [f32; 4], share: f32, look: &Look, colour: u32) {
         let [x, y, w, h] = at.map(|v| self.px(v));
         self.p.round_box([x, y, w, h], h as f32 / 2.0, |_| look.track);
         let full = (w as f32 * share.clamp(0.0, 1.0)).round() as i32;
@@ -262,11 +286,11 @@ impl Tile {
     pub fn fresh(size: Size, heat: &Heat) -> Tile {
         let all: Vec<Chosen> = (0..KEYS.len()).map(|n| Chosen(n, if !has_use(n) { Mode::Degrees } else if heat.told() { Mode::Both } else { Mode::Use })).collect();
         let mut values: Vec<Chosen> = all.into_iter().filter(|c| c.now(heat) != Now::Nothing).collect();
-        values.truncate(if size == Size::Small { 1 } else { 5 });
+        values.truncate(if matches!(size, Size::MINI | Size::SMALL) { 1 } else { 5 });
         if values.is_empty() {
             values.push(Chosen(0, Mode::Both));
         }
-        Tile { size, values, hour: size != Size::Medium }
+        Tile { size, values, hour: size != Size::MEDIUM }
     }
 
     /// None when this program knows none of its values: an empty card helps nobody.
@@ -279,7 +303,7 @@ impl Tile {
     pub fn write(&self, entry: &mut Value) {
         let strange = entry["values"].as_array().into_iter().flatten().filter(|v| Chosen::read(v).is_none()).cloned();
         let values: Vec<Value> = self.values.iter().map(|c| c.json()).chain(strange).collect();
-        (entry["size"], entry["values"], entry["hour"]) = (self.size.key().into(), values.into(), self.hour.into());
+        (entry["kind"], entry["size"], entry["values"], entry["hour"]) = ("temperatures".into(), self.size.key(), values.into(), self.hour.into());
     }
 
     /// The first value wants degrees, and nobody tells any.
@@ -294,24 +318,31 @@ impl Tile {
 
     /// The hour that is drawn as a line: in the large one, and in the medium one when it has nothing else beside the big number.
     fn chart(&self, heat: &Heat) -> Option<Vec<Option<i32>>> {
-        let wanted = match self.size {
-            Size::Small => false,
-            Size::Medium => self.values.len() == 1,
-            Size::Large => self.hour,
+        let wanted = match self.size.step() {
+            Step::List | Step::Medium => self.values.len() == 1,
+            Step::Large => self.hour,
+            _ => false,
         };
         self.values.first().filter(|_| wanted && !self.off(heat))?.hour(heat)
     }
 
     /// The values there is room for. The words about HWiNFO take the room of one.
     pub fn seen(&self, heat: &Heat, quiet: bool) -> &[Chosen] {
-        let most = match self.size {
-            Size::Small => 1,
-            Size::Medium if self.off(heat) && !quiet => 4,
-            Size::Medium => 5,
-            Size::Large if self.chart(heat).is_some() => 5,
-            Size::Large => 10,
+        let most = match self.size.step() {
+            Step::Mini | Step::Low | Step::Word | Step::Small => 1,
+            Step::Thin => piece::thin_rows(self.size),
+            Step::List if self.off(heat) && !quiet => 1,
+            Step::Medium if self.off(heat) && !quiet => self.lines(),
+            Step::List | Step::Medium => 1 + self.lines(),
+            Step::Large if self.chart(heat).is_some() => 5,
+            Step::Large => 10,
         };
         &self.values[..self.values.len().min(most)]
+    }
+
+    /// How many lines the right side has room for.
+    fn lines(&self) -> usize {
+        ((self.size.points()[1] - 2.0 * PAD + 8.0) / 32.0) as usize
     }
 
     /// Everything it shows, for a screen reader. `quiet`: another widget says already that HWiNFO is off.
@@ -324,91 +355,169 @@ impl Tile {
         off.into_iter().chain(values).chain(hour).collect::<Vec<_>>().join(". ")
     }
 
-    /// The hour of a small one, which has only room for its ends.
+    /// The hour of a small or a low one, which has only room for its ends.
     fn low(&self, heat: &Heat) -> Option<Vec<Option<i32>>> {
-        self.values.first().filter(|c| self.size == Size::Small && self.hour && c.now(heat) != Now::Nothing)?.hour(heat)
+        self.values.first().filter(|c| matches!(self.size.step(), Step::Small | Step::Low) && self.hour && c.now(heat) != Now::Nothing)?.hour(heat)
+    }
+
+    /// "50–66° last hour".
+    fn low_words(&self, heat: &Heat) -> Option<String> {
+        let [low, high] = ends(&self.low(heat)?)?;
+        let sign = if self.values.first()?.1 == Mode::Use { "%" } else { "°" };
+        Some(if low == high { format!("{low}{sign} last hour") } else { format!("{low}–{high}{sign} last hour") })
+    }
+
+    /// For the four small layouts.
+    fn brief(&self, heat: &Heat, quiet: bool) -> Option<Brief> {
+        let seen = self.seen(heat, quiet);
+        let lead = *seen.first()?;
+        let (_, ink, word) = lead.short(heat);
+        let alone = matches!(self.size.step(), Step::Mini | Step::Thin);
+        let rows = seen.iter().map(|c| {
+            let (number, ink, _) = c.short(heat);
+            // Where no line says it: the number of a processor can be its use or its heat.
+            let tail = match c.now(heat) {
+                Now::Use(_) if alone => c.word(),
+                Now::Free(..) if alone => "free",
+                _ => "",
+            };
+            Row { names: c.names(), number, tail, ink }
+        });
+        let word_ink = match lead.now(heat) {
+            Now::Degrees(_, zone) => Ink::Zone(zone),
+            _ if matches!(ink, Ink::Zone(_)) => ink,
+            _ => Ink::Soft,
+        };
+        // The narrow one ends with the word of its warmest number.
+        let worst = seen.iter().filter_map(|c| if let Now::Degrees(_, zone) = c.now(heat) { Some(zone) } else { None }).max();
+        let side = match lead.now(heat) {
+            Now::Degrees(d, zone) => Side::Bar((share(lead, d).clamp(0.0, 1.0) * 100.0) as u8, Ink::Zone(zone), self.low_words(heat).unwrap_or_default()),
+            Now::Use(u) => Side::Bar(u.clamp(0, 100) as u8, Ink::Zone(0), self.low_words(heat).unwrap_or_default()),
+            _ => Side::None,
+        };
+        Some(Brief {
+            sign: Sign::Temperatures,
+            title: lead.names(),
+            rows: rows.collect(),
+            low: [(Font::Strong, Ink::Text, lead.called(Font::Strong, self.size.points()[0] * 0.5 - PAD)), (if word_ink == Ink::Soft { Font::Plain } else { Font::Strong }, word_ink, word.clone())],
+            mark: false,
+            side,
+            foot: worst.map_or((word_ink, word.clone()), |zone| (Ink::Zone(zone), heat::ZONES[zone].into())),
+            word: (word_ink, vec![word]),
+        })
+    }
+
+    pub(super) fn pin(&self, heat: &Heat) -> (String, Ink) {
+        self.brief(heat, true).map_or_else(|| (String::new(), Ink::Soft), |mut b| {
+            let row = b.rows.swap_remove(0);
+            (row.number, row.ink)
+        })
+    }
+
+    /// Its first number for the bar, the value of its ring, its zone, and the words for it. There is no room for a drive, so then it is the processor.
+    pub(super) fn bar(&self, heat: &Heat) -> (String, i32, usize, String) {
+        let one = self.values.iter().copied().find(|v| !v.is_drive()).unwrap_or(Chosen(0, Mode::Degrees));
+        let (text, value, zone) = match (one.now(heat), one.used(heat)) {
+            (Now::Degrees(d, zone), _) => (format!("{d}°"), d, zone),
+            (_, Some(used)) => (format!("{used}%"), used, 0), // nobody knows the degrees, or they are not wanted
+            _ => ("–".into(), 0, 0),
+        };
+        let words = (one.0 < heat::PARTS.len()).then(|| heat.part(one.0)).flatten();
+        let words = words.unwrap_or_else(|| format!("{} {}", one.name(), if text == "–" { "has no reading" } else { &text }));
+        (text, value, zone, words)
     }
 
     pub fn draw(&self, heat: &Heat, light: bool, scale: f32, quiet: bool) -> Picture {
-        let look = if light { &LIGHT } else { &DARK };
-        let [w, h] = self.size.points().map(|v| (v * scale).round() as i32);
-        let mut page = Page { p: Picture::new(w, h), scale };
-        let (thin, round) = ((scale.round() as i32).max(1), ROUND * scale);
-        page.p.round_box([0, 0, w, h], round, |_| over(look.solid, look.line, 1.0));
-        page.p.round_box([thin, thin, w - 2 * thin, h - 2 * thin], round - thin as f32, |_| look.solid);
-
+        let (mut page, look) = Page::blank(self.size, light, scale);
+        let ([w, h], step) = (self.size.points(), self.size.step());
+        if let (Step::Mini | Step::Low | Step::Thin | Step::Word, Some(brief)) = (step, self.brief(heat, quiet)) {
+            let mut pieces = Pieces::default();
+            pieces.brief(self.size, &brief);
+            piece::paint(&mut page, look, &pieces.0);
+            return page.p;
+        }
         let seen = self.seen(heat, quiet);
         let Some(lead) = seen.first().copied() else { return page.p };
         // Without HWiNFO nobody knows any degrees. That is said once and big, and all values move beside it.
         let message = self.off(heat) && !quiet;
         if message {
-            let lines: &[&str] = if self.size == Size::Large { &["Start it to see temperatures"] } else { &["Start it to see", "temperatures"] };
-            say(&mut page, 16.0, "HWiNFO is off", lines, look);
+            let (title, lines): (&[&str], &[&str]) = if step == Step::Large { (&["HWiNFO is off"], &["Start it to see temperatures"]) } else { (&["HWiNFO", "is off"], &["Start it to see", "temperatures"]) };
+            say(&mut page, 16.0, title, lines, look);
         }
         let rest = if message { seen } else { &seen[1..] };
-        match self.size {
-            Size::Small if message => {}
-            Size::Small => {
-                let low = match lead.now(heat) {
-                    Now::Degrees(..) if self.low(heat).is_none() => Some(format!("Warm from {}°", lead.limits()[0])),
-                    Now::Degrees(..) | Now::Use(_) => self.low(heat).and_then(|hour| ends(&hour)).map(|[low, high]| {
-                        let sign = if lead.1 == Mode::Use { "%" } else { "°" };
-                        if low == high { format!("{low}{sign} last hour") } else { format!("{low}–{high}{sign} last hour") }
-                    }),
-                    _ => None,
-                };
-                big(&mut page, lead, heat, look, Some([if low.is_some() { 124.0 } else { 146.0 }, LEFT]));
-                if let Some(low) = low {
-                    let (words, x) = (page.plain(&low, page.px(LEFT)), page.px(PAD));
-                    page.put(&words, x, [136.0, 18.0], look.soft);
+        match step {
+            Step::Medium | Step::List => {
+                let (chart, list) = (self.chart(heat), step == Step::List);
+                let [side, right] = if list { LIST } else { [LEFT, RIGHT] };
+                if message && list {
+                    return page.p;
                 }
-            }
-            Size::Medium => {
-                let chart = self.chart(heat);
                 if !message {
-                    let wide = if rest.is_empty() && chart.is_none() { FULL - PAD } else { LEFT };
-                    big(&mut page, lead, heat, look, Some([146.0, wide]));
+                    let side = if rest.is_empty() && chart.is_none() { w - 2.0 * PAD } else { side };
+                    big(&mut page, lead, heat, look, Some([h - 22.0, side]), if rest.is_empty() && chart.is_none() && !list { LEFT } else { side });
                 }
                 match chart {
-                    Some(hour) => line(&mut page, [RIGHT, 24.0, WIDE, 100.0], &hour, lead, heat, look),
-                    None => rows(&mut page, rest, heat, look),
+                    Some(hour) => line(&mut page, [right + 2.0, 24.0, w - right - PAD - 2.0, h - 66.0], &hour, lead, heat, look),
+                    None => rows(&mut page, rest, heat, look, [right, w - right - PAD, h], self.lines()),
                 }
             }
-            Size::Large => {
+            Step::Large => {
                 let chart = self.chart(heat);
                 if !message {
-                    big(&mut page, lead, heat, look, chart.is_none().then_some([120.0, FULL - PAD]));
+                    big(&mut page, lead, heat, look, chart.is_none().then_some([112.0, w - 2.0 * PAD]), LEFT);
                 }
                 let top = match chart {
                     Some(hour) => {
-                        let high = if rest.is_empty() { 180.0 } else { 62.0 };
-                        line(&mut page, [PAD, 131.0, FULL - PAD, high], &hour, lead, heat, look);
-                        240.0
+                        // All that it is taller than the ready one goes to the line.
+                        let high = if rest.is_empty() { h - 158.0 } else { h - 258.0 };
+                        line(&mut page, [PAD, 116.0, w - 2.0 * PAD, high], &hour, lead, heat, look);
+                        h - 96.0
                     }
-                    None if message => 88.0,
-                    None => 148.0,
+                    None if message => 96.0,
+                    None => 140.0,
                 };
-                table(&mut page, top, rest, heat, look);
+                table(&mut page, top, rest, heat, look, [w, h]);
+            }
+            _ if message => {}
+            _ => {
+                let low = match lead.now(heat) {
+                    Now::Degrees(..) if self.low(heat).is_none() => Some(format!("Warm from {}°", lead.limits()[0])),
+                    _ => self.low_words(heat),
+                };
+                let most = w - 2.0 * PAD;
+                big(&mut page, lead, heat, look, Some([if low.is_some() { h - 44.0 } else { h - 22.0 }, most]), most);
+                if let Some(low) = low {
+                    let (words, x) = (page.plain(&low, page.px(most)), page.px(PAD));
+                    page.put(&words, x, [h - 36.0, look::TEXT[1]], look.soft);
+                }
             }
         }
         page.p
     }
 }
 
-/// A message at the left: one strong line, and soft ones below it.
-fn say(page: &mut Page, top: f32, title: &str, lines: &[&str], look: &Look) {
+/// A message at the left: large lines, and soft ones below them.
+fn say(page: &mut Page, mut top: f32, title: &[&str], lines: &[&str], look: &Look) {
     let (x, most) = (page.px(PAD), page.p.w - 2 * page.px(PAD));
-    page.put(&Words::strong(title, 17.0 * page.scale, most, false), x, [top, 22.0], look.text);
-    for (n, text) in lines.iter().enumerate() {
-        page.put(&page.plain(text, most), x, [top + 26.0 + 18.0 * n as f32, 18.0], look.soft);
+    let [size, high] = look::LARGE;
+    for text in title {
+        page.put(&Words::strong(text, size * page.scale, most, false), x, [top, high], look.text);
+        top += high;
+    }
+    for text in lines {
+        page.put(&page.plain(text, most), x, [top + 4.0, look::TEXT[1]], look.soft);
+        top += look::TEXT[1];
     }
 }
 
-/// The name, the big number and a line about it. `bar` is where the bar stands and how wide it is.
-fn big(page: &mut Page, c: Chosen, heat: &Heat, look: &Look, bar: Option<[f32; 2]>) {
-    let (x, most, now) = (page.px(PAD), page.px(LEFT), c.now(heat));
-    page.put(&page.strong(&c.name(), most), x, [16.0, 18.0], look.text);
-    let state = [94.0, 18.0];
+/// The name, the big number and a line about it. `bar` is where the bar stands and how wide it is, `room_wide` how wide the words may be.
+fn big(page: &mut Page, c: Chosen, heat: &Heat, look: &Look, bar: Option<[f32; 2]>, room_wide: f32) {
+    let (x, most, now) = (page.px(PAD), page.px(room_wide), c.now(heat));
+    let narrow = room_wide < LEFT;
+    let [size, high] = look::NUMBER;
+    let line = [36.0, high];
+    page.put(&page.strong(&c.called(Font::Strong, room_wide), most), x, [PAD, look::TEXT[1]], look.text);
+    let state = [88.0, look::TEXT[1]];
     let (number, sign, zone) = match now {
         Now::Degrees(d, zone) => (d.to_string(), "°".to_string(), zone),
         Now::Use(u) => (u.to_string(), "%".to_string(), 0),
@@ -418,7 +527,7 @@ fn big(page: &mut Page, c: Chosen, heat: &Heat, look: &Look, bar: Option<[f32; 2
         }
         Now::Nothing if !heat.told() && c.needs_degrees() => {
             // Another widget says already why there is none.
-            page.put(&Words::strong("–°", 56.0 * page.scale, most, true), x, [38.0, 56.0], look.soft);
+            page.put(&Words::strong("–°", size * page.scale, most, true), x, line, look.soft);
             let text = c.used(heat).map_or("No reading".to_string(), |u| format!("{u}% {}", c.word()));
             page.put(&page.plain(&text, most), x, state, look.soft);
             return;
@@ -426,15 +535,19 @@ fn big(page: &mut Page, c: Chosen, heat: &Heat, look: &Look, bar: Option<[f32; 2
         Now::Nothing => {
             let drive: &str = &format!("drive {}", DRIVES[(c.0.max(8)) - 8]);
             let why = if c.is_drive() { ["Windows finds no", drive] } else if c.1 == Mode::Use { ["Windows does not", "tell its use"] } else { ["HWiNFO does not", "send this value"] };
-            return say(page, 42.0, "No reading", &why, look);
+            if narrow {
+                page.put(&Words::strong("–", size * page.scale, most, true), x, line, look.soft);
+                page.put(&page.plain("No reading", most), x, state, look.soft);
+                return;
+            }
+            return say(page, 36.0, &["No reading"], &why, look);
         }
     };
     let (colour, soft) = if zone > 0 { (look.zones[zone], look.zones[zone]) } else { (look.text, look.soft) };
-    let line = [38.0, 56.0];
     // Two points to the left: the big numbers have more air at their side than the small letters have.
-    let mut end = page.put(&Words::strong(&number, 56.0 * page.scale, most, true), page.px(PAD - 2.0), line, colour);
+    let mut end = page.put(&Words::strong(&number, size * page.scale, most, true), page.px(PAD - 2.0), line, colour);
     // The small sign stands on the same line as the number: 0.41 of a size is from the middle of the letters down to there.
-    let (size, down) = if sign == "°" { (56.0, 0.0) } else { (22.0, 0.41 * (56.0 - 22.0)) };
+    let (size, down) = if sign == "°" { (size, 0.0) } else { (size * 0.4, 0.41 * 0.6 * size) };
     if let Now::Free(..) = now {
         end += page.px(3.0);
     }
@@ -443,7 +556,7 @@ fn big(page: &mut Page, c: Chosen, heat: &Heat, look: &Look, bar: Option<[f32; 2
     let (share, zone) = match now {
         Now::Degrees(d, zone) => {
             let end = page.put(&page.strong(heat::ZONES[zone], most), x, state, look.zones[zone]);
-            if let (Mode::Both, Some(used)) = (c.1, c.used(heat)) {
+            if let (Mode::Both, Some(used), false) = (c.1, c.used(heat), narrow) {
                 page.put(&page.plain(&format!(", {used}% {}", c.word()), x + most - end), end, state, look.soft);
             }
             (share(c, d), zone)
@@ -464,25 +577,28 @@ fn big(page: &mut Page, c: Chosen, heat: &Heat, look: &Look, bar: Option<[f32; 2
     }
 }
 
-/// The right side of the medium one: a line for each value, the name at the left and the number at the right.
-fn rows(page: &mut Page, values: &[Chosen], heat: &Heat, look: &Look) {
+/// The right side of the medium one and of the list: a line for each value, the name at the left and the number at the right. It begins at `x`, is
+/// `wide`, and has room for `most` lines in the height of the card.
+fn rows(page: &mut Page, values: &[Chosen], heat: &Heat, look: &Look, [x, wide, card]: [f32; 3], most: usize) {
     let (high, n) = (24.0, values.len() as f32);
-    let room = Size::Medium.points()[1] - 2.0 * PAD;
-    // Four fill the height. Fewer stay together in the middle.
-    let step = if values.len() == 4 { (room - high) / 3.0 } else { high + 8.0 };
+    let room = card - 2.0 * PAD;
+    // So many as have room fill the height. Fewer stay together in the middle.
+    let step = if values.len() == most && most > 1 { (room - high) / (n - 1.0) } else { high + 8.0 };
     let top = PAD + (room - high - step * (n - 1.0)) / 2.0;
-    let (left, right) = (page.px(RIGHT), page.px(RIGHT + WIDE));
+    let (left, right) = (page.px(x), page.px(x + wide));
     for (n, c) in values.iter().enumerate() {
         let line = [top + step * n as f32, high];
         let start = number(page, *c, heat, look, right, line, true);
-        page.put(&page.plain(&c.name(), start - left - page.px(8.0)), left, line, look.text);
+        // Some scales have wider letters, so a name needs a little more than its room at 100 %.
+        let name = c.called(Font::Plain, (start - left) as f32 / page.scale - 12.0);
+        page.put(&page.plain(&name, start - left - page.px(8.0)), left, line, look.text);
     }
 }
 
 /// The number of a row, and a triangle before it when it is warm. Gives back where it begins.
 /// `use_too`: there is no column for the use, so that it stands here when nobody knows degrees.
 fn number(page: &mut Page, c: Chosen, heat: &Heat, look: &Look, right: i32, line: [f32; 2], use_too: bool) -> i32 {
-    let most = page.px(WIDE);
+    let most = page.px(160.0);
     let (words, zone) = match (c.now(heat), c.used(heat).filter(|_| !heat.told())) {
         (Now::Degrees(d, zone), _) => (page.strong(&format!("{d}°"), most), zone),
         (Now::Free(gb, tight), _) => (page.strong(&room(gb).join(" "), most), tight as usize),
@@ -498,30 +614,32 @@ fn number(page: &mut Page, c: Chosen, heat: &Heat, look: &Look, right: i32, line
 }
 
 /// The rows of the large one: name, bar, number, and a column for the use.
-fn table(page: &mut Page, top: f32, values: &[Chosen], heat: &Heat, look: &Look) {
+fn table(page: &mut Page, top: f32, values: &[Chosen], heat: &Heat, look: &Look, [w, h]: [f32; 2]) {
     if values.is_empty() {
         return;
     }
-    let step = ((FULL - top) / values.len() as f32).clamp(20.0, 30.0);
+    // Where the use ends. A wider card has longer bars.
+    let (full, long) = (w - PAD, w - 280.0);
+    let step = ((h - PAD - top) / values.len() as f32).clamp(19.0, 30.0);
     // Without HWiNFO the use is all that anybody knows, whatever was chosen.
     let used = |c: &Chosen| c.used(heat).filter(|_| c.1 != Mode::Degrees);
     if values.iter().any(|c| used(c).is_some()) {
-        let (words, right) = (page.plain("Used", page.px(60.0)), page.px(FULL));
-        page.end(&words, right, [top - 18.0, 18.0], look.soft);
+        let (words, right) = (page.plain("Used", page.px(60.0)), page.px(full));
+        page.end(&words, right, [top - 20.0, look::TEXT[1]], look.soft);
     }
     for (n, c) in values.iter().enumerate() {
         let line = [top + step * n as f32, step];
-        page.put(&page.plain(&c.name(), page.px(BARS[0] - PAD - 8.0)), page.px(PAD), line, look.text);
-        number(page, *c, heat, look, page.px(NUMBERS), line, false);
+        page.put(&page.plain(&c.name(), page.px(BARS - PAD - 8.0)), page.px(PAD), line, look.text);
+        number(page, *c, heat, look, page.px(w - NUMBERS), line, false);
         let bar = match c.now(heat) {
             Now::Degrees(d, zone) => Some((share(*c, d), zone)),
             _ => used(c).map(|u| (u as f32 / 100.0, 0)),
         };
         if let Some((share, zone)) = bar {
-            page.bar([BARS[0], line[0] + step / 2.0 - 2.0, BARS[1], 4.0], share, look, look.zones[zone]);
+            page.bar([BARS, line[0] + step / 2.0 - 2.0, long, 4.0], share, look, look.zones[zone]);
         }
         if let Some(u) = used(c) {
-            let (words, right) = (page.plain(&format!("{u}%"), page.px(60.0)), page.px(FULL));
+            let (words, right) = (page.plain(&format!("{u}%"), page.px(60.0)), page.px(full));
             page.end(&words, right, line, look.soft);
         }
     }
@@ -534,7 +652,7 @@ fn ends(hour: &[Option<i32>]) -> Option<[i32; 2]> {
 }
 
 /// The last hour as a line in this box, now at its right end. It has a gap where nobody read. At the right are its highest and its lowest number, and
-/// 16 points more below it what the ends mean.
+/// 26 points more below it what the ends mean.
 fn line(page: &mut Page, [x, y, w, h]: [f32; 4], hour: &[Option<i32>], c: Chosen, heat: &Heat, look: &Look) {
     let Some([low, high]) = ends(hour) else { return };
     // At least 20 from top to bottom, or a calm hour would look like a wild one.
@@ -561,14 +679,14 @@ fn line(page: &mut Page, [x, y, w, h]: [f32; 4], hour: &[Option<i32>], c: Chosen
         page.p.round_box([(cx - r).round() as i32, (cy - r).round() as i32, (2.0 * r).round() as i32, (2.0 * r).round() as i32], r, |_| colour);
     }
     let right = page.px(x + w);
-    let first = up(high as f32) - 9.0;
-    let second = (up(low as f32) - 9.0).max(first + 16.0);
+    let first = up(high as f32) - 10.0;
+    let second = (up(low as f32) - 10.0).max(first + 18.0);
     for (v, top) in [(high, first), (low, second)].into_iter().take(1 + (low != high) as usize) {
         let words = page.plain(&format!("{v}{sign}"), page.px(ENDS));
-        page.end(&words, right, [top, 18.0], look.soft);
+        page.end(&words, right, [top, look::TEXT[1]], look.soft);
     }
     let (left, now) = (page.plain("Last hour", page.px(wide)), page.plain("Now", page.px(wide)));
-    let under = [y + h + 6.0, 18.0];
+    let under = [y + h + 6.0, look::TEXT[1]];
     page.put(&left, page.px(x), under, look.soft);
     page.end(&now, page.px(x + wide), under, look.soft);
 }
@@ -576,6 +694,7 @@ fn line(page: &mut Page, [x, y, w, h]: [f32; 4], hour: &[Option<i32>], c: Chosen
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::piece::Piece;
     use crate::heat::{tests::invented, Numbers};
     use serde_json::json;
 
@@ -589,7 +708,7 @@ mod tests {
     }
 
     fn medium(values: &[Chosen], heat: &Heat, light: bool, scale: f32) -> Picture {
-        Tile { size: Size::Medium, values: values.to_vec(), hour: false }.draw(heat, light, scale, false)
+        Tile { size: Size::MEDIUM, values: values.to_vec(), hour: false }.draw(heat, light, scale, false)
     }
 
     /// Every value, this one first.
@@ -638,7 +757,8 @@ mod tests {
     #[test]
     fn nothing_leaves_its_side_or_touches_the_edge() {
         let heats = [invented(COOL), invented(OFF), fullest(), invented([[None; 2]; 5]), Heat::default()];
-        for (scale, size) in [1.0, 1.25, 1.5].into_iter().flat_map(|s| SIZES.map(|size| (s, size.0))) {
+        let own = [Size(168, 300), Size(240, 200), Size(328, 240), Size(600, 328), Size(400, 700)];
+        for (scale, size) in [1.0, 1.25, 1.5].into_iter().flat_map(|s| [Size::SMALL, Size::MEDIUM, Size::LARGE].into_iter().chain(own).map(move |size| (s, size))) {
             let px = |v: f32| (v * scale).round() as i32;
             let [w, h] = size.points().map(px);
             for (n, heat) in heats.iter().enumerate() {
@@ -654,8 +774,8 @@ mod tests {
                         assert!(top >= px(14.0) && bottom <= h - px(11.0), "{what}: {top} to {bottom}");
                         let [left, _, right, _] = ink(&p, look, [edge, px(24.0), w - 2 * edge, h - px(48.0)]).expect("something to see");
                         assert!(left >= px(12.0) && right <= w - px(14.0), "{what}: {left} to {right}");
-                        if size == Size::Medium && (many > 1 || tile.chart(heat).is_some()) {
-                            assert_eq!(ink(&p, look, [px(153.0), edge, px(20.0), h - 2 * edge]), None, "{what}: between the two sides");
+                        if size.step() == Step::Medium && (many > 1 || tile.chart(heat).is_some()) {
+                            assert_eq!(ink(&p, look, [px(LEFT + PAD + 1.0), edge, px(6.0), h - 2 * edge]), None, "{what}: between the two sides");
                         }
                     }
                 }
@@ -668,25 +788,71 @@ mod tests {
         // A text that is cut ends with three dots. So with more room it would be wider.
         for scale in SCALES {
             let px = |v: f32| (v * scale).round() as i32;
-            let (plain, strong) = (|t: &str| Words::new(t, 13.0 * scale, 9999).w, |t: &str| Words::strong(t, 13.0 * scale, 9999, false).w);
-            for ((name, word, _), zone) in heat::PARTS.into_iter().flat_map(|part| heat::ZONES.map(|zone| (part, zone))) {
-                assert!(plain(name) + px(8.0) + strong(&format!("100% {word}")).max(px(16.0) + strong("150°")) <= px(WIDE), "{name} at {scale}");
-                assert!(plain(name) <= px(BARS[0] - PAD - 8.0), "{name} in the large one at {scale}");
+            let (plain, strong) = (|t: &str| Words::new(t, look::TEXT[0] * scale, 9999).w, |t: &str| Words::strong(t, look::TEXT[0] * scale, 9999, false).w);
+            // A row at the right side takes the longest name that has room beside its number.
+            let row = |c: Chosen, number: i32| {
+                let room = px(162.0) - number;
+                let name = c.called(Font::Plain, room as f32 / scale - 12.0);
+                assert!(plain(&name) <= room - px(8.0), "{name} at {scale}");
+            };
+            for (n, (name, word, _), zone) in heat::PARTS.into_iter().enumerate().flat_map(|(n, part)| heat::ZONES.map(|zone| (n, part, zone))) {
+                row(Chosen(n as _, Mode::Both), strong(&format!("100% {word}")).max(px(16.0) + strong("150°")));
+                assert!(plain(name) <= px(BARS - PAD - 8.0), "{name} in the large one at {scale}");
                 assert!(strong(name) <= px(LEFT) && strong(zone) + plain(&format!(", 100% {word}")) <= px(LEFT), "{name}, {zone} at {scale}");
             }
-            assert!(Words::strong("150", 56.0 * scale, 9999, true).w + Words::new("°", 56.0 * scale, 9999).w <= px(LEFT + 2.0), "three digits at {scale}");
+            assert!(Words::strong("150", look::NUMBER[0] * scale, 9999, true).w + Words::new("°", look::NUMBER[0] * scale, 9999).w <= px(LEFT + 2.0), "three digits at {scale}");
             for n in 5..10 {
                 let (name, number) = (Chosen(n, Mode::Degrees).name(), if n < 8 { "150°" } else { "9.9 TB" });
-                assert!(strong(&name) <= px(LEFT) && plain(&name) <= px(BARS[0] - PAD - 8.0), "{name} at {scale}");
-                assert!(plain(&name) + px(24.0) + strong(number) <= px(WIDE), "{name} at {scale}");
+                assert!(strong(&name) <= px(LEFT) && plain(&name) <= px(BARS - PAD - 8.0), "{name} at {scale}");
+                row(Chosen(n, Mode::Degrees), px(16.0) + strong(number));
             }
             for text in ["Warm from 90°", "104–150° last hour", "100–100% last hour", "Start it to see", "Windows does not", "HWiNFO does not", "send this value"] {
                 assert!(plain(text) <= px(LEFT), "{text} at {scale}");
             }
             for [number, unit] in [0, 999, 1000, 10188, 10189, 900_000].map(room) {
-                assert!(Words::strong(&number, 56.0 * scale, 9999, true).w + px(3.0) + Words::new(&unit, 22.0 * scale, 9999).w <= px(LEFT + 2.0), "{number} {unit} at {scale}");
+                assert!(Words::strong(&number, look::NUMBER[0] * scale, 9999, true).w + px(3.0) + Words::new(&unit, look::NUMBER[0] * 0.4 * scale, 9999).w <= px(LEFT + 2.0), "{number} {unit} at {scale}");
             }
-            assert!(["HWiNFO is off", "No reading"].iter().all(|t| Words::strong(t, 17.0 * scale, 9999, false).w <= px(LEFT)));
+            // The narrow left side of the list, and the shortest name of each value in the smallest card.
+            for number in ["150", "100"] {
+                assert!(Words::strong(number, look::NUMBER[0] * scale, 9999, true).w + Words::new("°", look::NUMBER[0] * scale, 9999).w <= px(LIST[0] + 2.0), "{number} in the list at {scale}");
+            }
+            assert!((0..KEYS.len()).all(|n| strong(&Chosen(n, Mode::Degrees).called(Font::Strong, LIST[0])) <= px(LIST[0]) + 1), "the names in the list at {scale}");
+            for (title, most) in [("HWiNFO is off", Size::LARGE.points()[0] - 2.0 * PAD), ("HWiNFO", LEFT), ("is off", LEFT)] {
+                assert!(Words::strong(title, look::LARGE[0] * scale, 9999, false).w <= px(most), "{title} at {scale}");
+            }
+        }
+    }
+
+    /// The four small layouts, with the longest numbers: every piece inside the card, none over another, none cut.
+    #[test]
+    fn the_small_layouts_have_room_for_everything() {
+        let sides = [64, 72, 95, 96, 111, 112, 155, 156, 167, 199, 200, 240, 400, 900];
+        for heat in [invented(COOL), invented(OFF), fullest(), Heat::default()] {
+            for (size, first) in sides.iter().flat_map(|w| sides.map(|h| Size(*w, h))).flat_map(|size| (0..10).map(move |n| (size, n))) {
+                if !matches!(size.step(), Step::Mini | Step::Low | Step::Thin | Step::Word) {
+                    continue;
+                }
+                let tile = Tile { size, values: from(first, Mode::Both), hour: true };
+                let mut pieces = Pieces::default();
+                pieces.brief(size, &tile.brief(&heat, false).unwrap());
+                let [w, h] = size.points();
+                let mut before: Vec<[f32; 4]> = vec![];
+                for piece in &pieces.0 {
+                    let at = match piece {
+                        Piece::Text { font, text, x, y, most, ends, .. } => {
+                            let wide = font.wide(text);
+                            assert!(wide <= most + 1.0, "{size:?}: {text} gets dots");
+                            let x = if *ends { x - wide } else { *x };
+                            [x, *y, x + wide, y + font.size()[1]]
+                        }
+                        Piece::Bar { at, .. } | Piece::Mark(at) | Piece::Cover { at, .. } | Piece::Button { at, .. } => [at[0], at[1], at[0] + at[2], at[1] + at[3]],
+                        Piece::Sign { at, .. } => [at[0], at[1], at[0] + 16.0, at[1] + 16.0],
+                    };
+                    assert!(at[0] >= 7.0 && at[1] >= 7.0 && at[2] <= w - 7.0 && at[3] <= h - 7.0, "{size:?}: {piece:?} leaves the card");
+                    assert!(before.iter().all(|b| at[2] <= b[0] || b[2] <= at[0] || at[3] <= b[1] + 4.0 || b[3] <= at[1] + 4.0), "{size:?}: {piece:?} covers another one");
+                    before.push(at);
+                }
+            }
         }
     }
 
@@ -694,7 +860,7 @@ mod tests {
     fn warm_is_told_by_more_than_the_colour() {
         let (cool, warm) = (invented(COOL), invented([COOL[0], [Some(78), Some(3)], COOL[2], COOL[3], COOL[4]]));
         for scale in SCALES {
-            let row = [176.0, 16.0, 160.0, 24.0].map(|v: f32| (v * scale).round() as i32);
+            let row = [RIGHT, 16.0, 162.0, 24.0].map(|v: f32| (v * scale).round() as i32);
             let width = |heat: &Heat| {
                 let p = medium(&ALL, heat, false, scale);
                 (row[0]..row[0] + row[2]).filter(|x| ink(&p, &DARK, [*x, row[1], 1, row[3]]).is_some()).count()
@@ -702,13 +868,13 @@ mod tests {
             assert!(width(&warm) >= width(&cool) + (8.0 * scale) as usize, "the triangle before the number, at {scale}");
             let p = medium(&ALL, &warm, false, scale);
             // Between two full pixels of a row nothing may shine through.
-            let left = row[0] + row[2] - Words::strong("78°", 13.0 * scale, 999, false).w - (16.0 * scale).round() as i32;
+            let left = row[0] + row[2] - Words::strong("78°", look::TEXT[0] * scale, 999, false).w - (16.0 * scale).round() as i32;
             let full = |x: i32, y: i32| p.px[(y * p.w + x) as usize] >> 8 & 255 >= (DARK.zones[1] >> 8 & 255) - 16; // green: 29 on the ground, 179 when full
             let holes = (row[1]..row[1] + row[3]).filter(|y| {
-                let on: Vec<i32> = (left..left + (13.0 * scale) as i32).filter(|x| full(*x, *y)).collect();
+                let on: Vec<i32> = (left..left + (look::TEXT[0] * scale) as i32).filter(|x| full(*x, *y)).collect();
                 on.last().is_some_and(|last| last - on[0] + 1 != on.len() as i32)
             });
-            assert!((left..left + (13.0 * scale) as i32).any(|x| full(x, row[1] + row[3] / 2)), "this is where it is, at {scale}");
+            assert!((left..left + (look::TEXT[0] * scale) as i32).any(|x| full(x, row[1] + row[3] / 2)), "this is where it is, at {scale}");
             assert_eq!(holes.count(), 0, "the triangle is full, at {scale}");
         }
     }
@@ -738,23 +904,23 @@ mod tests {
         heat.free = vec![('C', 12), ('D', 1536)];
         let all = [ALL[0], Chosen(1, Mode::Degrees), Chosen(2, Mode::Use), Chosen(5, Mode::Degrees), Chosen(8, Mode::Degrees), Chosen(9, Mode::Degrees)];
         let words = "Processor 62 °C, cool, 11% used. Graphics card 49 °C, cool. SSD 2% busy. Graphics hot spot 52 °C, cool. Free on C 12 GB, almost full";
-        assert_eq!(tile(Size::Medium, &all, false).words(&heat, false), words, "the sixth has no room, so it is not told");
-        assert_eq!(tile(Size::Large, &all, false).words(&heat, false), format!("{words}. Free on D 1.5 TB"));
+        assert_eq!(tile(Size::MEDIUM, &all, false).words(&heat, false), words, "the sixth has no room, so it is not told");
+        assert_eq!(tile(Size::LARGE, &all, false).words(&heat, false), format!("{words}. Free on D 1.5 TB"));
         let [low, high] = ends(&ALL[0].hour(&heat).unwrap()).unwrap();
-        assert_eq!(tile(Size::Small, &all, true).words(&heat, false), format!("Processor 62 °C, cool, 11% used. Last hour {low} to {high} °C"));
-        assert_eq!(tile(Size::Small, &all, true).words(&invented(OFF), false), "HWiNFO is off. Start it to see temperatures. Processor 11% used");
-        assert_eq!(tile(Size::Small, &all[1..], false).words(&invented(OFF), true), "Graphics card no reading");
+        assert_eq!(tile(Size::SMALL, &all, true).words(&heat, false), format!("Processor 62 °C, cool, 11% used. Last hour {low} to {high} °C"));
+        assert_eq!(tile(Size::SMALL, &all, true).words(&invented(OFF), false), "HWiNFO is off. Start it to see temperatures. Processor 11% used");
+        assert_eq!(tile(Size::SMALL, &all[1..], false).words(&invented(OFF), true), "Graphics card no reading");
     }
 
     #[test]
     fn a_new_one_shows_what_this_computer_can_tell() {
         let fresh = |size, heat: &Heat| Tile::fresh(size, heat).values;
-        assert_eq!(fresh(Size::Medium, &invented(COOL)), ALL);
-        assert_eq!(fresh(Size::Small, &invented(COOL)), ALL[..1]);
-        let off = fresh(Size::Large, &invented(OFF));
+        assert_eq!(fresh(Size::MEDIUM, &invented(COOL)), ALL);
+        assert_eq!(fresh(Size::SMALL, &invented(COOL)), ALL[..1]);
+        let off = fresh(Size::LARGE, &invented(OFF));
         assert_eq!(off, [Chosen(0, Mode::Use), Chosen(2, Mode::Use), Chosen(3, Mode::Use), Chosen(8, Mode::Degrees), Chosen(9, Mode::Degrees)], "nothing that says no reading");
         assert!(SIZES.iter().all(|s| !Tile::fresh(s.0, &invented(OFF)).off(&invented(OFF))), "so it does not ask for HWiNFO");
-        assert_eq!(fresh(Size::Small, &Heat::default()), ALL[..1], "nobody knows anything: no crash");
+        assert_eq!(fresh(Size::SMALL, &Heat::default()), ALL[..1], "nobody knows anything: no crash");
         assert_eq!(offered(&invented(OFF), &[Chosen(5, Mode::Degrees)]), [0, 2, 3, 5, 8, 9], "what is chosen stays in the list");
     }
 
@@ -783,7 +949,7 @@ mod tests {
         ];
         for scale in [1.0, 1.5] {
             let gap = (16.0 * scale) as i32;
-            let [s, m, l] = SIZES.map(|size| size.0.points().map(|v| (v * scale).round() as i32));
+            let [_, s, m, l] = SIZES.map(|size| size.0.points().map(|v| (v * scale).round() as i32));
             // The small and the medium one stand above each other, left of the large one.
             let (wide, high) = (m[0] + l[0] + 3 * gap, l[1] + gap);
             let mut sheet = Picture::new(wide * 3, high * 4 + gap);
@@ -792,9 +958,9 @@ mod tests {
             for (n, (values, heat, hour, quiet)) in cases.iter().enumerate() {
                 let (x, y) = (gap + n as i32 % 3 * wide, gap + n as i32 / 3 * high);
                 let tile = |size| Tile { size, values: values.to_vec(), hour: *hour }.draw(heat, light, scale, *quiet);
-                sheet.put(&tile(Size::Small), x, y);
-                sheet.put(&tile(Size::Medium), x, y + s[1] + gap);
-                sheet.put(&tile(Size::Large), x + m[0] + gap, y);
+                sheet.put(&tile(Size::SMALL), x, y);
+                sheet.put(&tile(Size::MEDIUM), x, y + s[1] + gap);
+                sheet.put(&tile(Size::LARGE), x + m[0] + gap, y);
             }
             crate::glass::tests::save(&folder.join(format!("tile-{}{}.bmp", if light { "light-" } else { "" }, (scale * 100.0) as i32)), &sheet);
         }

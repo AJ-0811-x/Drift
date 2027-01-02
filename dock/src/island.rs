@@ -1,13 +1,17 @@
 //! The island as a program of its own: `drift-taskbar --island`. It talks to many parts of Windows and reads calendars that strangers write into, so a
 //! mistake in it must never take the dock away. The dock starts it, and starts it again when it falls. It ends with the dock.
-use crate::{open_process, settings::saved_shows};
-use drift_common::{changes::wide, data_dir, test_dir};
-use drift_island::Island;
+use crate::{
+    news, open_process,
+    settings::{save_shows, saved_shows},
+};
+use drift_common::{changes::wide, data_dir, saved_wish, test_dir, Wish};
+use drift_island::{Island, Told};
 use std::{
+    io::{BufRead, BufReader, Write},
     path::Path,
     process::{Command, Stdio},
     ptr::{null, null_mut},
-    sync::mpsc::Receiver,
+    sync::{mpsc::Receiver, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -21,8 +25,11 @@ use windows_sys::Win32::{
 const LOOK: u32 = WM_APP + 1;
 /// With the seconds. 0 ends the timer.
 const TIMER: u32 = WM_APP + 2;
-/// With the degrees of the processor.
-const HEAT: u32 = WM_APP + 3;
+/// The widgets want to know what is new, with 1 also what plays. The answer is a line on the standard output, which only the dock has.
+const NEWS: u32 = WM_APP + 3;
+
+/// Somebody pressed play or pause on a widget.
+const PRESS: u32 = WM_APP + 4;
 
 fn class() -> Vec<u16> {
     wide(if test_dir().is_some() { "Drift Island test" } else { "Drift Island" })
@@ -46,12 +53,23 @@ pub fn timer(seconds: usize) -> bool {
     post(TIMER, seconds)
 }
 
-pub fn heat(degrees: usize) {
-    post(HEAT, degrees);
+/// False: it does not run.
+pub fn news(songs: bool) -> bool {
+    post(NEWS, songs as usize)
+}
+
+/// Back, play or pause, next, and for the timer pause or go on.
+pub fn press(which: usize) {
+    post(PRESS, which);
 }
 
 pub fn close() {
     post(WM_CLOSE, 0);
+}
+
+/// Whether the time stands on the screen without the island: in the dock, or in the taskbar of Windows.
+fn time_shows(wish: &Wish) -> bool {
+    wish.look != "glass" || wish.parts.clock
 }
 
 /// `dock` is the process it belongs to.
@@ -63,6 +81,22 @@ pub fn run(dock: u32) -> bool {
         return true;
     }
     let Ok(island) = Island::start(shows, test_dir().is_some()) else { return false };
+    island.clock(time_shows(&saved_wish(&dir)));
+    let own = dir.clone();
+    island.picks(Arc::new(move |off| match off {
+        Some(off) => {
+            let mut shows = saved_shows(&own);
+            off(&mut shows);
+            if save_shows(&own, &shows).is_ok() {
+                look_again();
+            }
+        }
+        None => {
+            if let Ok(window) = std::env::current_exe().and_then(|exe| Command::new(exe).arg("--window").spawn()) {
+                unsafe { AllowSetForegroundWindow(window.id()) };
+            }
+        }
+    }));
     if test_dir().is_none() {
         island.version(env!("CARGO_PKG_VERSION"));
     }
@@ -78,7 +112,7 @@ pub fn run(dock: u32) -> bool {
             WaitForSingleObject(process as _, INFINITE);
             PostMessageW(w as _, WM_CLOSE, 0, 0);
         });
-        let (mut m, mut off): (MSG, bool) = (std::mem::zeroed(), false);
+        let (mut m, mut off, mut told): (MSG, bool, Option<Told>) = (std::mem::zeroed(), false, None);
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             match m.message {
                 LOOK => {
@@ -88,9 +122,19 @@ pub fn run(dock: u32) -> bool {
                         break;
                     }
                     island.set(shows);
+                    island.clock(time_shows(&saved_wish(&dir)));
                 }
                 TIMER => island.timer(m.wParam as u32),
-                HEAT => island.heat(m.wParam as u8),
+                PRESS => island.press(m.wParam),
+                NEWS => {
+                    // No answer at all when it hangs. An empty line: the same as before.
+                    if let Some(new) = island.told(m.wParam == 1).map(Some) {
+                        let line = if new == told { Ok(String::new()) } else { serde_json::to_string(&new) };
+                        // Nobody hears it when the dock is gone. Then this ends anyway.
+                        _ = line.map(|line| writeln!(std::io::stdout(), "{line}"));
+                        told = new;
+                    }
+                }
                 WM_CLOSE => break,
                 _ => {
                     DispatchMessageW(&m);
@@ -112,11 +156,15 @@ pub fn keep(dir: &Path, wake: Receiver<usize>) {
 fn one_island(seconds: usize) -> bool {
     let start = Instant::now();
     let quiet = Stdio::null;
-    let child = std::env::current_exe().and_then(|exe| Command::new(exe).args(["--island", &std::process::id().to_string()]).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn());
+    let child = std::env::current_exe().and_then(|exe| Command::new(exe).args(["--island", &std::process::id().to_string()]).stdin(quiet()).stdout(Stdio::piped()).stderr(quiet()).spawn());
     child.is_ok_and(|mut child| {
         // A timer that somebody started while there was no island.
         while seconds > 0 && start.elapsed() < Duration::from_secs(5) && !timer(seconds) {
             thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(out) = child.stdout.take() {
+            // Ends with the island.
+            thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).for_each(|line| news::heard(&line)));
         }
         child.wait().is_ok_and(|how| how.success())
     })
@@ -144,6 +192,17 @@ fn keep_one(dir: &Path, wake: Receiver<usize>, mut run: impl FnMut(usize) -> boo
 #[cfg(test)]
 mod fall_tests {
     use super::*;
+
+    #[test]
+    fn the_island_says_the_time_only_where_nothing_else_does() {
+        let mut wish = Wish::default().with("dock");
+        wish.parts.clock = false;
+        assert!(time_shows(&wish), "the taskbar of Windows has its own clock");
+        let mut wish = wish.with("glass");
+        assert!(!time_shows(&wish));
+        wish.parts.clock = true;
+        assert!(time_shows(&wish));
+    }
 
     #[test]
     fn also_the_last_fall_gives_the_microphone_back() {

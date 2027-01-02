@@ -14,10 +14,7 @@ windows-numerics = "0.3"
 # The same list for every part, or cargo compiles this big package again for each of them. Add a line when you need one more.
 windows = { version = "0.62", features = [
   "ApplicationModel",
-  "Devices_Bluetooth",
-  "Devices_Enumeration",
   "Devices_Power",
-  "Devices_Radios",
   "Foundation",
   "Foundation_Collections",
   "Foundation_Numerics",
@@ -97,7 +94,6 @@ windows = { version = "0.62", features = [
   "Win32_System_WinRT_Graphics",
   "Win32_System_WinRT_Graphics_Capture",
   "Win32_System_WinRT_Media",
-  "Win32_System_Wmi",
   "Win32_UI_Accessibility",
   "Win32_UI_Controls",
   "Win32_UI_HiDpi",

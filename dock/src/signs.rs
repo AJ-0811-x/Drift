@@ -1,6 +1,10 @@
 //! What the signs of the status piece show: the connection, the sound, the battery, the date and the time. It only reads. The degrees are from heat.rs.
 
-use crate::heat::{self, Heat};
+use crate::{
+    desk::sign::Sign,
+    heat::{self, Heat},
+    news::News,
+};
 use std::ptr::null;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
@@ -54,9 +58,47 @@ pub struct Signs {
     pub day: String,
     /// How warm and how busy the computer is. None while the chip for it is off.
     pub heat: Option<Arc<Heat>>,
+    /// For the free widgets made of words. None while nobody shows one.
+    pub news: Option<Arc<News>>,
+    /// The numbers that the person put into the bar.
+    pub pins: Vec<Pin>,
+}
+
+/// One number in the bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pin {
+    /// Its number in the file.
+    pub n: u64,
+    pub sign: Sign,
+    /// Empty when there is nothing to tell: then only its sign stands there.
+    pub text: String,
+    /// How full the ring of the temperatures is. For music: 1 when it plays, 2 when it is paused.
+    pub value: i32,
+    /// 0 is fine, 1 wants a look, 2 is too much.
+    pub zone: usize,
+    /// For the label, and for a screen reader.
+    pub name: String,
 }
 
 impl Signs {
+    /// The text, the value and the zone of the chip with the temperatures: what the person put there, or the processor.
+    pub fn chip(&self) -> Option<(String, i32, usize)> {
+        if let Some(pin) = self.warm() {
+            return Some((pin.text.clone(), pin.value, pin.zone));
+        }
+        self.heat.as_ref()?.chip().map(|(number, sign, zone)| (format!("{number}{sign}"), number, zone))
+    }
+
+    /// The temperatures that the person put there.
+    pub fn warm(&self) -> Option<&Pin> {
+        self.pins.iter().find(|p| p.sign == Sign::Temperatures)
+    }
+
+    /// The numbers beside the chip.
+    pub fn others(&self) -> impl Iterator<Item = &Pin> {
+        self.pins.iter().filter(|p| p.sign != Sign::Temperatures)
+    }
+
     /// The signs from left to right: the connection, the sound, and the battery if there is one. They are from Segoe Fluent Icons.
     pub fn glyphs(&self) -> Vec<&'static str> {
         let net = match self.net {
@@ -219,7 +261,7 @@ pub fn time(at: *const SYSTEMTIME) -> String {
 }
 
 /// One text that Windows writes in the person's own format. Empty when it refuses.
-fn text(fill: impl FnOnce(*mut u16, i32) -> i32) -> String {
+pub(crate) fn text(fill: impl FnOnce(*mut u16, i32) -> i32) -> String {
     let mut buf = [0u16; 80];
     let length = fill(buf.as_mut_ptr(), buf.len() as i32);
     // The length counts the ending zero, and it is 0 when Windows refuses.

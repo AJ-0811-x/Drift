@@ -36,7 +36,7 @@ type Outline = (i32, [i32; 4]); // the kind of shape, and its edges
 static CUT: Mutex<Option<HashMap<isize, (Vec<Piece>, bool, Outline)>>> = Mutex::new(None);
 
 /// The build of Windows. 22000 is the first Windows 11.
-fn build() -> u32 {
+pub fn build() -> u32 {
     #[link(name = "ntdll")]
     extern "system" {
         fn RtlGetVersion(about: *mut OSVERSIONINFOW) -> i32;

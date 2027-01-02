@@ -144,17 +144,11 @@ impl Reader {
         let _ = Builder::new().spawn(move || {
             let (start, mut heat, mut minute, mut before) = (Instant::now(), Heat::default(), 0, times());
             sleep(Duration::from_millis(300)); // how busy the processor is can only be told for some time
-            let mut told: Option<(i32, Instant)> = None;
             while wanted.strong_count() > 0 {
                 let (now, after) = (start.elapsed().as_secs() / 60, times());
                 heat.look(busy(before, after), copy(&name()));
                 heat.keep(now - minute);
                 (minute, before) = (now, after);
-                // The island shows it in its clock and forgets it after 30 s. It is told when it changes, or after 20 s.
-                if let Some(degrees) = heat.now[0][0].filter(|d| told.is_none_or(|(old, at)| old != *d || at.elapsed() >= Duration::from_secs(20))) {
-                    crate::island::heat(degrees as usize);
-                    told = Some((degrees, Instant::now()));
-                }
                 let new = Arc::new(heat.clone()); // before the lock, because the dock waits for it
                 if let Ok(mut last) = LAST.lock() {
                     *last = Some((Instant::now(), new));
@@ -432,7 +426,9 @@ pub mod tests {
     fn two_graphics_cards_and_degrees_in_fahrenheit() {
         let mut all = memory(seconds(), &[(7, "GPU Core Load", 3.0), (1, "GPU Temperature", 140.0), (7, "GPU Core Load", 99.0), (1, "Drive Temperature", 42.0)]);
         let mut set = |row: usize, at: usize, to: &[u8]| all[64 + 460 * row + at..][..to.len()].copy_from_slice(to);
-        [(1, 4, &[2][..]), (2, 4, &[2]), (1, 268, b"\xb0F"), (3, 268, b"\xb0C")].map(|(row, at, to)| set(row, at, to));
+        for (row, at, to) in [(1, 4, &[2][..]), (2, 4, &[2]), (1, 268, b"\xb0F"), (3, 268, b"\xb0C")] {
+            set(row, at, to);
+        }
         let heat = look(r"Local\Drift test heat g", Some(&all));
         assert_eq!(heat.now[1], [Some(60), Some(99)], "both from the same card, 140 °F are 60 °C");
         assert_eq!(heat.now[2][0], Some(42));

@@ -41,9 +41,9 @@ use windows_sys::Win32::{
         Gdi::DeleteObject,
     },
     Storage::Packaging::Appx::GetApplicationUserModelId,
-    System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
+    System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
     UI::{
-        Input::KeyboardAndMouse::VK_LWIN,
+        Input::KeyboardAndMouse::{IsWindowEnabled, VK_LWIN},
         Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
         WindowsAndMessaging::*,
     },
@@ -573,30 +573,66 @@ fn who(w: HWND) -> Who {
 }
 
 /// What covers a whole screen and has no title bar. A maximised window has one, also when it does not draw it.
-fn is_full(style: u32, window: [i32; 4], screen: [i32; 4]) -> bool {
+pub fn is_full(style: u32, window: [i32; 4], screen: [i32; 4]) -> bool {
     let covers = window[0] <= screen[0] && window[1] <= screen[1] && window[2] >= screen[2] && window[3] >= screen[3];
     covers && style & WS_CAPTION != WS_CAPTION
 }
 
-/// Is a game or a video in full screen here? Small things without a title bar above it do not count, a normal window does.
-pub fn full_screen(screen: [i32; 4]) -> bool {
-    for w in top_windows() {
-        if unsafe { IsWindowVisible(w) } == 0 {
+/// A layer that lies over a game, like the one of Discord. Others that let the mouse or the keyboard through are left out by `edges` already.
+fn is_overlay(ex: u32) -> bool {
+    ex & WS_EX_TOPMOST != 0 && ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) != 0
+}
+
+/// The first of these windows that fills the screen, with its style, its extended style and its edges.
+/// Small things without a title bar above it do not count, a normal window does.
+fn first_full<T>(windows: impl Iterator<Item = (T, u32, u32, [i32; 4])>, screen: [i32; 4]) -> Option<T> {
+    for (w, style, _ex, at) in windows {
+        if at[0] >= screen[2] || at[2] <= screen[0] || at[1] >= screen[3] || at[3] <= screen[1] {
             continue;
         }
-        let Some(RECT { left, top, right, bottom }) = edges(w) else { continue };
-        if left >= screen[2] || right <= screen[0] || top >= screen[3] || bottom <= screen[1] {
-            continue;
-        }
-        let style = unsafe { GetWindowLongW(w, GWL_STYLE) } as u32;
-        if is_full(style, [left, top, right, bottom], screen) {
-            return true;
+        if is_full(style, at, screen) {
+            return Some(w);
         }
         if style & WS_CAPTION == WS_CAPTION {
-            return false;
+            return None;
         }
     }
-    false
+    None
+}
+
+/// Not our own pictures of a window on its way: they can cover a whole screen, and are no film.
+fn seen(w: HWND) -> Option<(HWND, u32, u32, [i32; 4])> {
+    if unsafe { IsWindowVisible(w) } == 0 || crate::glass::grow::is_ours(w) {
+        return None;
+    }
+    let RECT { left, top, right, bottom } = edges(w)?;
+    unsafe { Some((w, GetWindowLongW(w, GWL_STYLE) as u32, GetWindowLongW(w, GWL_EXSTYLE) as u32, [left, top, right, bottom])) }
+}
+
+/// Is a game or a video in full screen here?
+pub fn full_screen(screen: [i32; 4]) -> bool {
+    first_full(top_windows().into_iter().filter_map(seen), screen).is_some()
+}
+
+/// The app that is in full screen here: first the window that has the keyboard, then the others from the top, and never an overlay.
+pub fn filling(screen: [i32; 4]) -> Option<HWND> {
+    let front = unsafe { GetForegroundWindow() };
+    first_full(std::iter::once(front).chain(top_windows()).filter_map(seen).filter(|w| !is_overlay(w.2)), screen)
+}
+
+/// The class of a window and the file of its program. The file is empty when Windows does not tell it.
+pub fn class_and_file(w: HWND) -> (String, String) {
+    let (mut class, mut process) = ([0u16; 64], 0);
+    unsafe {
+        let n = GetClassNameW(w, class.as_mut_ptr(), 64).max(0) as usize;
+        GetWindowThreadProcessId(w, &mut process);
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        let file = if p.is_null() { String::new() } else { file_of(p) };
+        if !p.is_null() {
+            CloseHandle(p);
+        }
+        (String::from_utf16_lossy(&class[..n]), file)
+    }
 }
 
 /// Is the cover of a screenshot tool here?
@@ -610,13 +646,73 @@ pub fn title(w: isize) -> String {
     String::from_utf16_lossy(&text[..n.max(0) as usize])
 }
 
-/// Also when one of its own dialogs is in front.
+/// Also when one of its own dialogs is in front. Never when it is minimized: Explorer keeps the keyboard even then.
 pub fn in_front(w: isize) -> bool {
-    unsafe { GetAncestor(crate::glass::stage::front(), GA_ROOTOWNER) as isize == w }
+    unsafe { GetAncestor(crate::glass::stage::front(), GA_ROOTOWNER) as isize == w && IsIconic(w as HWND) == 0 }
+}
+
+/// The edges of two windows can lie over each other by this much and nobody would say that one covers the other.
+const FRAME: i32 = 8;
+
+/// Does a click send this window away? Yes when it has the keyboard, and also when nobody else's window lies over it: to bring it would change
+/// nothing that the person can see. That is so after a click on the desktop, the island or a widget, or while they work on another screen.
+pub fn in_sight(w: isize) -> bool {
+    let (h, me) = (w as HWND, unsafe { GetCurrentProcessId() });
+    if in_front(w) {
+        return true;
+    }
+    if unsafe { IsWindowVisible(h) == 0 || IsIconic(h) != 0 } {
+        return false;
+    }
+    let style = |w: HWND| unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32;
+    let (normal, high) = (windows(), style(h) & WS_EX_TOPMOST != 0);
+    let (mut others, mut own) = (vec![], vec![]);
+    for (i, x) in top_windows().into_iter().enumerate() {
+        let (root, mut process) = (unsafe { GetAncestor(x, GA_ROOTOWNER) }, 0);
+        unsafe { GetWindowThreadProcessId(x, &mut process) };
+        if let Some((.., ex, at)) = seen(x) {
+            if root == h {
+                own.push((i, at)); // itself and its dialogs are one thing
+            } else if process != me && !is_overlay(ex) && (high || ex & WS_EX_TOPMOST == 0) && normal.iter().any(|n| n.1 == root as isize) {
+                others.push((i, at)); // what stays on top of everything would still lie there when this window comes
+            }
+        }
+        if x == h {
+            break;
+        }
+    }
+    !own.is_empty() && !covered_by(&own, &others)
+}
+
+/// Lies one of `others` above one of `own`, and over a part of it? Each with its place from the top.
+fn covered_by(own: &[(usize, [i32; 4])], others: &[(usize, [i32; 4])]) -> bool {
+    let over = |a: &[i32; 4], b: &[i32; 4]| a[2].min(b[2]) - a[0].max(b[0]) > FRAME && a[3].min(b[3]) - a[1].max(b[1]) > FRAME;
+    own.iter().any(|(i, a)| others.iter().any(|(n, b)| n < i && over(a, b)))
 }
 
 pub fn minimise(w: isize) {
-    unsafe { ShowWindowAsync(w as HWND, SW_MINIMIZE) };
+    if unsafe { ShowWindowAsync(w as HWND, SW_MINIMIZE) } == 0 {
+        // Windows does not let us do that to a program that runs as administrator, but it takes what its own button sends.
+        unsafe { PostMessageW(w as HWND, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0) };
+    }
+}
+
+/// Does this window wait for an answer? Then its question comes to the front and flashes. Windows' own button does not minimize such a window
+/// either, and some programs throw the question away when somebody else does.
+pub fn asks(w: isize) -> bool {
+    let w = w as HWND;
+    unsafe {
+        if IsWindowVisible(w) == 0 || IsIconic(w) != 0 || IsWindowEnabled(w) != 0 {
+            return false;
+        }
+        let above = |x: HWND| Some(GetWindow(x, GW_OWNER)).filter(|o| !o.is_null());
+        let is_question = |x: &HWND| IsWindowVisible(*x) != 0 && IsWindowEnabled(*x) != 0 && std::iter::successors(above(*x), |x| above(*x)).any(|o| o == w);
+        let Some(question) = top_windows().into_iter().find(is_question) else { return false };
+        SetForegroundWindow(question);
+        let cb = size_of::<FLASHWINFO>() as u32;
+        FlashWindowEx(&FLASHWINFO { cbSize: cb, hwnd: question, dwFlags: FLASHW_CAPTION, uCount: 3, dwTimeout: 80 });
+    }
+    true
 }
 
 /// As the X of the window does it, so an app can still ask to save.
@@ -627,6 +723,12 @@ pub fn close(w: isize) {
 /// The one of these windows that is furthest in front, so the one that was used last.
 pub fn last_used(windows: &[isize]) -> Option<isize> {
     top_windows().into_iter().map(|w| w as isize).find(|w| windows.contains(w))
+}
+
+/// All of these windows are minimized: the one that went last. Windows puts a window that goes behind all others.
+pub fn went_last(windows: &[isize]) -> Option<isize> {
+    let all_gone = windows.iter().all(|w| unsafe { IsIconic(*w as HWND) } != 0);
+    top_windows().into_iter().rev().map(|w| w as isize).find(|w| all_gone && windows.contains(w))
 }
 
 pub fn bring(w: isize) {
@@ -698,6 +800,14 @@ pub mod invented {
         Who { id: String::new(), exe: format!("{name}.exe") }
     }
 
+    /// The same, each with the icon of a program of Windows.
+    pub fn with_icons(pins: &[(&str, &str)]) -> Apps {
+        let mut all = apps(&pins.iter().map(|p| p.0).collect::<Vec<_>>());
+        let root = std::env::var("SystemRoot").unwrap_or_default();
+        all.list.iter_mut().zip(pins).for_each(|(app, (_, file))| app.icon = format!(r"{root}\{file},0"));
+        all
+    }
+
     /// Nothing is pinned but these.
     pub fn apps(pins: &[&str]) -> Apps {
         let list = pins.iter().map(|name| App::new(who(name), name.to_string(), format!("{name}.exe"), true)).collect();
@@ -712,6 +822,17 @@ mod tests {
 
     fn who(id: &str, exe: &str) -> Who {
         Who { id: id.into(), exe: exe.into() }
+    }
+
+    #[test]
+    fn what_covers_a_window() {
+        let (own, dialog) = ((3, [0, 0, 800, 600]), (1, [300, 200, 1000, 400]));
+        assert!(!covered_by(&[own], &[]));
+        assert!(covered_by(&[own], &[(2, [700, 500, 1500, 1100])]), "a part of it");
+        assert!(!covered_by(&[own], &[(2, [792, 0, 1500, 600]), (1, [0, 592, 800, 1200])]), "only the frames");
+        assert!(!covered_by(&[own], &[(4, [0, 0, 800, 600])]), "lies below");
+        assert!(covered_by(&[dialog, own], &[(0, [900, 200, 1500, 400])]), "its dialog counts");
+        assert!(!covered_by(&[dialog, own], &[(2, [900, 200, 1500, 400])]), "that lies between them, and not over the window");
     }
 
     #[test]
@@ -886,6 +1007,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(is_gone(&open));
         assert!(!is_gone(r"C:\gone\App.exe") && !is_gone(r"shell:AppsFolder\Gone"), "nothing is left for these, so nobody asks at every look");
+    }
+
+    #[test]
+    fn under_an_overlay_the_game_counts() {
+        let (screen, all, game) = ([0, 0, 1920, 1080], [0, 0, 1920, 1080], ("game", 0, 0, [0, 0, 1920, 1080]));
+        let app = |windows: &[(&'static str, u32, u32, [i32; 4])]| first_full(windows.iter().copied().filter(|w| !is_overlay(w.2)), screen);
+        for with in [WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_NOACTIVATE] {
+            assert_eq!(app(&[("overlay", 0, WS_EX_TOPMOST | with, all), game]), Some("game"), "{with:#x}");
+        }
+        assert_eq!(app(&[game, ("always on top", 0, WS_EX_TOPMOST, all)]), Some("game"), "who has the keyboard is asked first");
+        assert_eq!(app(&[("web page", 0, WS_EX_LAYERED, all), game]), Some("web page"), "layered alone is no overlay");
+        assert_eq!(app(&[("overlay", 0, WS_EX_TOPMOST | WS_EX_LAYERED, all), ("window", WS_CAPTION, 0, [10, 10, 900, 700])]), None);
     }
 
     #[test]

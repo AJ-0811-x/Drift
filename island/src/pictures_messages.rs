@@ -4,7 +4,7 @@ use super::*;
 
 const GROUND: [(u32, u32); 2] = [(0xffe9_eef5, 0xff2b_3440), (0xff25_2f42, 0xffd5_dbe6)];
 
-fn with(list: &[(&str, u32, Option<u32>)]) -> Now {
+pub(super) fn with(list: &[(&str, u32, Option<u32>)]) -> Now {
     let messages = list
         .iter()
         .map(|(name, number, colour)| {
@@ -51,18 +51,17 @@ fn messages() {
             ("", pair(&worst)),
         ];
         let brief = |now: &Now, first, second| state(&artist, now, Form::Brief(first, second), None);
-        let runs = Bit::Runs;
         let right: Vec<(&str, Picture)> = vec![
             ("Under the mouse", state(&artist, &two, Form::Large(Thing::Messages), Some((Act::Open(0), false)))),
             ("", state(&artist, &one, Form::Large(Thing::Messages), None)),
             ("", state(&artist, &with(&[("The long name of a program that never ends", 12_345, None)]), Form::Large(Thing::Messages), None)),
             ("", state(&artist, &worst, Form::Large(Thing::Messages), None)),
-            ("Over a window, for 5 seconds", brief(&came("Team", "#harbour", "Mina", &two), runs(Thing::Messages), None)),
-            ("", brief(&came("B", "Quarterly planning with the whole Lisbon team", "Maximiliana-Alexandra", &worst), runs(Thing::Messages), None)),
-            ("Then, also behind a timer or a question", brief(&two, runs(Thing::Messages), None)),
-            ("", brief(&worst, runs(Thing::Messages), None)),
-            ("", brief(&two, runs(Thing::Timer), Some(runs(Thing::Messages)))),
-            ("", brief(&two, Bit::Needs, Some(runs(Thing::Messages)))),
+            ("Over a window, for 5 seconds", brief(&came("Team", "#harbour", "Mina", &two), Thing::Messages, None)),
+            ("", brief(&came("B", "Quarterly planning with the whole Lisbon team", "Maximiliana-Alexandra", &worst), Thing::Messages, None)),
+            ("Then, also behind a timer or a question", brief(&two, Thing::Messages, None)),
+            ("", brief(&worst, Thing::Messages, None)),
+            ("", brief(&two, Thing::Timer, Some(Thing::Messages))),
+            ("", brief(&two, Thing::Call, Some(Thing::Messages))),
             ("Without details", state(&artist, &two, Form::Tiny(Thing::Messages), None)),
         ];
         let mut all = Picture::new(px(1680.0), px(640.0));

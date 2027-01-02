@@ -1,7 +1,7 @@
 //! Which app uses the microphone or the camera, and whether that is a call. Windows notes it in the registry and tells when it changes.
 //! No sound and no picture is ever read here.
 use super::apps::{self, Program};
-use crate::now::{Call, Uses};
+use crate::now::{Back, Call, Uses};
 use std::os::windows::ffi::OsStrExt;
 use windows::{
     core::{Result, BOOL, PCWSTR, PWSTR},
@@ -13,7 +13,7 @@ use windows::{
             SystemInformation::GetTickCount64,
             Threading::{CreateEventW, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
         },
-        UI::WindowsAndMessaging::{EnumWindows, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOPMOST},
+        UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOPMOST},
     },
 };
 
@@ -284,6 +284,34 @@ pub fn windows(right: &dyn Fn(&Program) -> bool) -> Vec<(isize, String)> {
     look.1
 }
 
+/// The window the person works in, its title, and whether it is T3 Code. None for our own ones and for what belongs to Windows: the desktop, the taskbar, the start menu.
+pub fn in_front() -> Option<(isize, String, bool)> {
+    unsafe {
+        let (w, mut title, mut class, mut process) = (GetForegroundWindow(), [0u16; 300], [0u16; 64], 0);
+        let n = GetWindowTextW(w, &mut title) as usize;
+        let c = GetClassNameW(w, &mut class) as usize;
+        GetWindowThreadProcessId(w, Some(&mut process));
+        if n == 0 || process == std::process::id() {
+            return None;
+        }
+        let file = Program::of(process).map(|p| p.file.to_lowercase()).unwrap_or_default();
+        let windows = file.contains(r"\windows\systemapps\") || file.ends_with(r"\explorer.exe") && String::from_utf16_lossy(&class[..c]) != "CabinetWClass";
+        (!windows).then(|| (w.0 as isize, String::from_utf16_lossy(&title[..n]), file.rsplit('\\').next().is_some_and(|f| f.starts_with("t3 code"))))
+    }
+}
+
+/// The process and the thread of a window. Zeros when it is gone.
+pub fn owner(window: isize) -> [u32; 2] {
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(HWND(window as _), Some(&mut process)) };
+    [process, thread]
+}
+
+/// Whether the window is still there and still the same one.
+pub fn still(back: &Back) -> bool {
+    back.owner != [0; 2] && owner(back.window) == back.owner
+}
+
 /// The browser window that shows a page of Meet, and its room. Only windows with such a title are looked at closer.
 pub fn meet() -> Option<(isize, Option<String>)> {
     unsafe extern "system" fn next(w: HWND, found: LPARAM) -> BOOL {
@@ -404,6 +432,22 @@ impl Privacy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_way_back_leads_only_to_the_same_window() {
+        use windows::{core::w, Win32::UI::WindowsAndMessaging::*};
+        let window = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), w!("Letter"), Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.unwrap();
+        let number = window.0 as isize;
+        let back = |owner| Back { window: number, owner, ..Back::default() };
+        let [process, thread] = owner(number);
+        assert_eq!(process, std::process::id());
+        assert!(still(&back([process, thread])));
+        assert!(!still(&back([process + 4, thread])), "another program has the number now");
+        assert!(!still(&back([process, thread + 4])), "another thread has the number now");
+        unsafe { DestroyWindow(window) }.unwrap();
+        assert!(!still(&back([process, thread])), "closed");
+        assert!(!still(&back(owner(number))), "closed before it was noted");
+    }
 
     #[test]
     fn apps_for_calls_are_known_by_their_program_or_package() {

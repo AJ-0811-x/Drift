@@ -50,6 +50,10 @@ pub const ISLAND: u32 = WM_APP + 11; // look again at what the island may show
 pub const TIMER_ON: u32 = WM_APP + 12; // with the seconds
 pub const ASKS: u32 = WM_APP + 13; // what does the menu want? One of the numbers below, and 0 for nothing
 pub const SIZE: u32 = WM_APP + 14; // how big are the icons? See size.rs
+pub const WIDGETS: u32 = WM_APP + 15; // one of the three below
+pub const ADD: usize = 1; // opens the library
+pub const REMOVE: usize = 2; // with the number of the widget, or 0 for all
+pub const EXPOSED: usize = 3; // did Windows refuse to hide one with names?
 
 const WITH_WINDOW: usize = 1;
 const STAY: usize = 2;
@@ -157,6 +161,7 @@ pub fn run(drift: Option<u32>, hidden: bool) -> bool {
     let Some(dir) = data_dir() else { return false };
     let _ = std::fs::create_dir_all(&dir);
     writable(&dir);
+    crate::glass::grow::tidy();
     let Some(changes) = open() else { return false };
     let (chosen, asks) = Settings::open(dir.clone(), changes, || post(CHANGED));
     let (wake, woken) = channel();
@@ -234,11 +239,13 @@ unsafe extern "system" fn on_message(w: HWND, message: u32, a: WPARAM, b: LPARAM
         VERSION => return version() as LRESULT,
         CHANGED => {
             look_again_at(app.settings.trial());
+            island::look_again(); // the dock may have lost or got its clock
             post(IDLE);
         }
         SHOW => show(),
         STARTS => return app.settings.set_startup(a != 0).is_ok() as LRESULT,
         ISLAND => {
+            glass::saved();
             if !island::look_again() {
                 let _ = app.island.lock().unwrap().send(0);
             }
@@ -247,6 +254,11 @@ unsafe extern "system" fn on_message(w: HWND, message: u32, a: WPARAM, b: LPARAM
         TIMER_ON => return timer(a) as LRESULT,
         ASKS => return app.asks.swap(0, SeqCst) as LRESULT,
         SIZE => return glass::size::last(),
+        WIDGETS if a == EXPOSED => return glass::exposed() as LRESULT,
+        WIDGETS if app.settings.current().look == "glass" && matches!(a, ADD | REMOVE) => {
+            glass::widgets((a == REMOVE).then_some(b as u64));
+            return 1;
+        }
         PICK => pick(a as i32, b != 0),
         ICON => match b as u32 & 0xFFFF {
             WM_CONTEXTMENU => menu(w, a as i16 as i32, (a >> 16) as i16 as i32),
@@ -286,7 +298,7 @@ fn look_again_at(time: Option<u64>) {
 }
 
 /// False: the island is off.
-fn timer(seconds: usize) -> bool {
+pub fn timer(seconds: usize) -> bool {
     let wanted = drift_common::data_dir().is_some_and(|dir| saved_shows(&dir).on);
     if wanted && !island::timer(seconds) {
         let _ = app().island.lock().unwrap().send(seconds);
@@ -379,7 +391,7 @@ unsafe fn menu(w: HWND, x: i32, y: i32) {
         add(KEEP, "Keep this look", false);
     }
     // The way to the panel for the keyboard. The number stands here too, because a screen reader says a menu by itself.
-    let heat = heat::last().filter(|_| wish.look == "glass" && wish.parts.heat);
+    let heat = heat::last().filter(|_| wish.look == "glass");
     if let Some((heat, (number, sign, _))) = heat.and_then(|h| h.chip().map(|chip| (h, chip))) {
         let what = if heat.told() { "temperatures" } else { "how busy it is" }; // also when only the processor's is missing
         add(HEAT, &format!("Show {what} (processor {number}{})", if sign == '%' { "%" } else { " °C" }), false);
@@ -389,10 +401,10 @@ unsafe fn menu(w: HWND, x: i32, y: i32) {
         add(id, name, id == look_button(&wish));
     }
     line();
-    if wish.look == "glass" {
-        add(MOTION, "Always animate", wish.motion);
-    } else {
+    if wish.look != "glass" {
         add(HIDE, "Hide until you point at the edge", wish.autohide);
+    } else if wish.motion {
+        add(MOTION, "Always animate", true); // only for who has it on from before
     }
     add(STARTUP, "Start with Windows", settings().startup());
     line();

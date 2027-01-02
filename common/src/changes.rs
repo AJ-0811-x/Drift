@@ -26,15 +26,21 @@ pub enum What {
     AutoHide,
     /// The Windows taskbar is hidden, and a dock of our own takes its place.
     Glass,
+    /// The small taskbar of Windows.
+    Size,
     Startup,
 }
 
-pub const ALL: [What; 4] = [What::Taskbar, What::AutoHide, What::Glass, What::Startup];
+pub const ALL: [What; 5] = [What::Taskbar, What::AutoHide, What::Glass, What::Size, What::Startup];
 /// Stands for Windows' auto-hide setting, which is asked for and set through Explorer, not in the registry.
 const APPBAR: &str = "appbar";
 /// Where Windows keeps "Show flashing on taskbar apps". While that is on, an app that wants attention brings a hidden taskbar
 /// back, and it stays there. Like auto-hide itself this is the real setting in a test profile too.
 const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+
+/// Windows' own "Taskbar size", since build 26300. Not documented by Microsoft; tried on 2 January 2027: 1 is small, and the taskbar follows at once.
+const SIZE: &str = "TaskbarSize";
+const SMALL: u32 = 1;
 
 /// Where Explorer writes down for its own next start whether the taskbar hides: the lowest bit of the ninth byte.
 const STUCK: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3";
@@ -205,7 +211,8 @@ impl Changes {
         let mut list = from(&all.file).or_else(|| from(&all.second())).unwrap_or_else(|| match all.file.try_exists() {
             Ok(false) => vec![],
             // A list that is damaged or cannot be read: undoing something that was never done is harmless, forgetting it is not.
-            _ => all.mine.iter().copied().map(clean).collect(),
+            // Only not for the size of the taskbar: a small one can be the person's own.
+            _ => all.mine.iter().copied().filter(|w| *w != What::Size).map(clean).collect(),
         });
         // Turned on by a Drift from before this list existed.
         if mine.contains(&What::Startup) && !list.iter().any(|e| e.what == What::Startup) && all.run_value().is_ok_and(|v| all.ours(&v)) {
@@ -264,6 +271,7 @@ impl Changes {
                 vec![(APPBAR.into(), self.name), (advanced, "TaskbarFlashing")]
             }
             What::Glass => vec![(APPBAR.into(), self.name)], // not the flashing: a hidden taskbar does not come up for it
+            What::Size => vec![(if cfg!(test) { format!(r"{}\Advanced", self.root) } else { ADVANCED.into() }, SIZE)],
             What::Startup => {
                 vec![(format!(r"{}\Run", self.root), self.name), (format!(r"{}\Explorer\StartupApproved\Run", self.root), self.name)]
             }
@@ -364,6 +372,7 @@ impl Changes {
             What::Taskbar => vec![], // the shape of a window is stored nowhere
             What::AutoHide => [ABS_AUTOHIDE, 0].map(|n| Some((REG_DWORD, n.to_le_bytes().to_vec()))).into(), // hides, no flashing
             What::Glass => vec![Some((REG_DWORD, ABS_AUTOHIDE.to_le_bytes().to_vec()))], // so that windows can use the whole height
+            What::Size => vec![Some((REG_DWORD, SMALL.to_le_bytes().to_vec()))],
             What::Startup => {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name(self.exes()[0]);
                 let line = wide(&format!("\"{}\" --hidden", exe.display()));
@@ -390,6 +399,16 @@ impl Changes {
 
     pub fn set_glass(&self) -> Res<()> {
         self.set(What::Glass, true)
+    }
+
+    pub fn set_small(&self) -> Res<()> {
+        self.set(What::Size, true)
+    }
+
+    /// False when the person chose the small taskbar in Windows itself. That stays theirs.
+    pub fn size_is_ours(&self) -> bool {
+        // From the file: the settings are another process than the dock, which changes it.
+        listed(&self.file).contains(&What::Size) || self.places(What::Size).all(|(key, name)| read(&key, &name).is_ok_and(|v| v.is_none_or(|(_, d)| d != SMALL.to_le_bytes())))
     }
 
     /// Does something only while this change is on. So hiding the taskbar once more can never come after the undo.
@@ -441,6 +460,11 @@ impl Changes {
                     "The Windows taskbar hides on every screen. For this, Windows' own setting \"Automatically hide the taskbar\" is turned on.".to_string(),
                     "Move the mouse to the bottom edge to see the dock with your pinned apps. It works with the mouse, not with the keyboard.".to_string(),
                     format!("To go back, open Drift Taskbar from the Start menu and choose another look. Your taskbar and its settings are then as before, also when you quit or uninstall {n}, or when it is closed by force."),
+                ]),
+                What::Size => ("Small taskbar", "Make the taskbar small?".to_string(), "Make it small", [
+                    "This uses Windows' own setting \"Taskbar size\". The taskbar and its icons get smaller.".to_string(),
+                    "Your setting from before is saved first.".to_string(),
+                    format!("It comes back when you choose Normal or Glass, quit {n} or uninstall it, and by itself if the app is closed by force."),
                 ]),
                 What::Startup => ("Startup entry", format!("Start {n} with the computer?"), "Add entry", [
                     format!("This adds one entry, named {n}, to the startup apps of your Windows account."),
@@ -591,6 +615,61 @@ mod tests {
     }
 
     #[test]
+    fn the_small_taskbar_goes_back_to_what_it_was_also_to_nothing_and_a_persons_own_small_one_stays_theirs() {
+        let place = Place::new("size");
+        let (key, name) = place.open().places(What::Size).next().unwrap();
+        for was in [None, Some((REG_DWORD, vec![0u8, 0, 0, 0]))] {
+            write(&key, &name, &was).unwrap();
+            let all = place.open();
+            assert!(all.size_is_ours());
+            all.set_small().unwrap();
+            assert_eq!(readable(&read(&key, &name).unwrap()), json!(1));
+            assert!(all.size_is_ours() && place.open().has(What::Size), "known after a crash");
+            drop(all);
+            place.open().undo(What::temporary).unwrap();
+            assert_eq!(read(&key, &name).unwrap(), was, "the watchdog, after the program was ended by force");
+            let all = place.open();
+            all.set_small().unwrap();
+            all.close().unwrap();
+            assert_eq!(read(&key, &name).unwrap(), was, "quit");
+            place.open().set_small().unwrap();
+            place.open().undo(|_| true).unwrap();
+            assert_eq!(read(&key, &name).unwrap(), was, "--undo, which the uninstaller calls too");
+            assert!(!place.open().has(What::Size));
+        }
+        write(&key, &name, &Some((REG_DWORD, vec![1, 0, 0, 0]))).unwrap();
+        assert!(!place.open().size_is_ours());
+    }
+
+    /// The settings open the list once. The dock writes into it while they are open.
+    #[test]
+    fn open_settings_know_that_the_dock_made_the_taskbar_small() {
+        let place = Place::new("size-two");
+        let (key, name) = place.open().places(What::Size).next().unwrap();
+        write(&key, &name, &None).unwrap();
+        let (settings, dock) = (place.open(), place.open());
+        for _ in 0..2 {
+            dock.set_small().unwrap();
+            assert!(settings.size_is_ours(), "small, by the dock");
+            dock.undo(What::temporary).unwrap();
+            assert!(settings.size_is_ours(), "normal");
+        }
+        write(&key, &name, &Some((REG_DWORD, vec![1, 0, 0, 0]))).unwrap();
+        assert!(!settings.size_is_ours(), "small, by the person in Windows");
+    }
+
+    #[test]
+    fn a_damaged_list_leaves_a_persons_own_small_taskbar() {
+        let place = Place::new("size-damaged");
+        let (key, name) = place.open().places(What::Size).next().unwrap();
+        let small = Some((REG_DWORD, vec![1u8, 0, 0, 0]));
+        write(&key, &name, &small).unwrap();
+        fs::write(&place.0, "{ not a list").unwrap();
+        place.open().undo(|_| true).unwrap();
+        assert_eq!(read(&key, &name).unwrap(), small);
+    }
+
+    #[test]
     fn glass_saves_auto_hide_alone_and_hides_nothing_after_the_undo() {
         let place = Place::new("glass");
         let all = place.open();
@@ -682,7 +761,7 @@ mod tests {
         assert!(bar().startup_on() && listed(&place.0.with_extension("bar")) == [What::Startup]);
         fs::write(place.0.with_extension("bar"), "{ not a list").unwrap();
         fs::remove_file(place.0.with_extension("bak")).unwrap();
-        assert_eq!(bar().on(), ALL);
+        assert_eq!(bar().on(), ALL.into_iter().filter(|w| *w != What::Size).collect::<Vec<_>>(), "nobody knows who made the taskbar small");
         bar().undo(|_| true).unwrap();
         assert!(read(&run, "Drift").unwrap().is_some() && read(&run, "Drift Taskbar").unwrap().is_none());
         let _ = fs::remove_file(place.0.with_extension("bar"));

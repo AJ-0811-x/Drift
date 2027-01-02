@@ -42,7 +42,7 @@ const TEAM: PCSTR = s!("WITH
             OR t.thread_id IN q OR coalesce(json_extract(t.payload_json, '$.lineage.parentThreadId'), '') NOT IN (SELECT thread_id FROM w))))");
 
 /// One line, whatever was in it.
-fn line(text: &serde_json::Value, without: &str) -> String {
+pub fn line(text: &serde_json::Value, without: &str) -> String {
     let text = text.as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() { without.into() } else { text }
 }

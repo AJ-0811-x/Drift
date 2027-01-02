@@ -140,7 +140,7 @@ mod tests {
     fn it_asks_once_a_day_also_when_nothing_came_back() {
         let (asked, mut kept) = (Cell::new(0), Kept::default());
         let now = 400 * DAY;
-        let mut at = |kept: &mut Kept, now| {
+        let at = |kept: &mut Kept, now| {
             assert_eq!(kept.ask(now, "1.2.0", |k| assert_eq!(k.asked, now), |_| { asked.set(asked.get() + 1); Err(windows::Win32::Foundation::E_FAIL.into()) }), None);
             asked.get()
         };

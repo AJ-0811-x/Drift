@@ -119,8 +119,8 @@ mod tests {
             for icon in ICONS {
                 let px = |v: f32| (v * scale).round();
                 let size = px(icon as f32);
-                let bottom = (px(ABOVE) + px(PAD) + size - size * GROWN).min(px(ABOVE)).round() - px(10.0);
-                assert!(bottom >= px(28.0), "{icon} at {scale}: {bottom}");
+                let bottom = (px(ABOVE) + px(PAD) + size - size * GROWN).min(px(ABOVE)).round() - px(crate::look::SPACES[1]);
+                assert!(bottom >= px(crate::look::ROW), "{icon} at {scale}: {bottom}");
                 desk::room_for(icon);
                 assert!(desk::foot() >= LIFT + FEET + PAD + icon as f32 + 2.0, "{icon}");
             }
@@ -166,7 +166,7 @@ mod tests {
         }
         if let Some(h) = hover {
             let (name, [x, w]) = (label(&s, "Music", 240.0, colours.label), spots.items[h]);
-            p.put(&name, (x + w / 2.0) as i32 - name.w / 2, (foot - w as i32).min(above) - 10 - name.h);
+            p.put(&name, (x + w / 2.0) as i32 - name.w / 2, (foot - w as i32).min(above) - 8 - name.h);
         }
         behind(&p, if light { "white" } else { "sky" }, glass, round, colours.tint)
     }
@@ -206,15 +206,15 @@ mod tests {
     #[test]
     #[ignore = "real screen"]
     fn real_screen() {
-        use crate::{desk::{self, Home, Store}, desk::tile::{Size, Tile as Card}, glass::{free::Free, hear, screens, Glass}};
+        use crate::{desk::{self, Card, Home, Store}, glass::{free::Free, hear, screens, Glass}};
         use std::{io::Write, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
         use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
         let dir = std::path::PathBuf::from(std::env::var("REAL").unwrap());
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let mut glass = Glass::new().expect("docks on the real screens");
-        let (mut store, card) = (Store::new(&dir), Card::fresh(Size::Small, &Default::default()));
+        let (mut store, card) = (Store::new(&dir), Card::fresh(&serde_json::json!({"kind": "temperatures", "size": "S"}), &Default::default(), true).unwrap());
         for (key, s) in desk::keyed(&screens(), &drift_engine::screens()) {
-            let [w, h] = card.size.points().map(|v| s.px(v));
+            let [w, h] = card.size().points().map(|v| s.px(v));
             store.add(&card, &Home::of(&key, "", &s, [(s.area[0] + s.area[2] - w) / 2, s.area[3] - s.px(70.0) - h, w, h]), &[]).unwrap();
         }
         glass.free = Free::new(Some(dir.clone()));

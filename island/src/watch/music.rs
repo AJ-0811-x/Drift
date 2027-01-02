@@ -150,7 +150,7 @@ fn listen(tell: Tell, own: Sender<What>, heard: Receiver<What>) {
             id.clear();
             if last.is_none() || gone.get_or_insert_with(Instant::now).elapsed() >= GONE {
                 gone = None;
-                if last.take().is_some() && !tell.tell(|core| core.now.music = None) {
+                if last.take().is_some() && !tell.tell(|core| core.song(None)) {
                     break;
                 }
             }
@@ -161,7 +161,7 @@ fn listen(tell: Tell, own: Sender<What>, heard: Receiver<What>) {
             continue; // many apps repeat every second where they are
         }
         last = Some(music.clone());
-        if !tell.tell(move |core| core.now.music = Some(music)) {
+        if !tell.tell(move |core| core.song(Some(music))) {
             break;
         }
     }
@@ -320,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bars_get_the_colour_of_the_picture_and_can_be_seen_on_black() {
+    fn the_length_gets_the_colour_of_the_picture_and_can_be_seen_on_black() {
         let one = |c: u32| Picture { w: 8, h: 8, px: vec![c; 64] };
         assert_eq!(tint(&one(0xff80_8080)), 0, "grey has no colour");
         let blue = tint(&one(0xff00_0060));

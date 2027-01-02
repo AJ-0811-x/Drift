@@ -117,7 +117,7 @@ pub(super) fn signs(all: bool, used: i32) -> Signs {
 
 #[derive(Clone, Copy)]
 pub(super) struct Pin {
-    /// The middle of its click area, from the upper left corner of the panel.
+    /// The middle of its click area, from the lower right corner of the panel, which stays where it is when the panel grows.
     pub mid: [i32; 2],
     /// The click area: left, top, width, height from that corner.
     pub area: [i32; 4],
@@ -160,6 +160,8 @@ impl Rig {
         crate::apps::invented::open(&names.iter().enumerate().map(|(n, name)| (*name, 100 + n as isize, 1)).collect::<Vec<_>>());
         let mut glass = Glass::new().expect("a Glass on the invented screens");
         glass.apps = crate::apps::invented::apps(&names);
+        glass.free = free::Free::new(None); // no widgets, or they would take the temperatures out of the bar
+        glass.chip(true);
         Rig { glass, screens }
     }
 
@@ -263,10 +265,10 @@ impl Rig {
         title(self.panel())
     }
 
-    /// Looks for the place in the header where the window says `name`.
+    /// Looks for the place in the lower right corner where the window says `name`.
     pub fn find_pin(&mut self, name: &str) -> Pin {
         self.away();
-        let [left, top, ..] = self.body();
+        let [left, _, right, bottom] = self.body();
         let s = self.screens.iter().find(|s| left >= s.area[0] && left < s.area[2]).copied().expect("on a screen");
         let mut seen = vec![];
         let mut says = |rig: &mut Rig, at: [i32; 2]| {
@@ -278,8 +280,8 @@ impl Rig {
             }
             now == name
         };
-        for y in (top + 3..top + s.px(48.0)).step_by(5) {
-            for x in (left + 3..left + s.px(56.0)).step_by(5) {
+        for y in (bottom - s.px(48.0)..bottom - 3).step_by(5) {
+            for x in (right - s.px(56.0)..right - 3).step_by(5) {
                 if !says(self, [x, y]) {
                     continue;
                 }
@@ -304,15 +306,15 @@ impl Rig {
                 let l = mx - (0..100).take_while(|d| says(self, [mx - d, my])).last().unwrap_or(0);
                 let r = mx + (0..100).take_while(|d| says(self, [mx + d, my])).last().unwrap_or(0);
                 self.away();
-                return Pin { mid: [(l + r) / 2 - left, my - top], area: [l - left, t - top, r - l + 1, b - t + 1] };
+                return Pin { mid: [(l + r) / 2 - right, my - bottom], area: [l - right, t - bottom, r - l + 1, b - t + 1] };
             }
         }
-        panic!("point 1.1/1.2: a place in the upper left of the panel whose name is `{name}` expected; the names seen there were {seen:?}");
+        panic!("point 1.1/1.2: a place in the lower right of the panel whose name is `{name}` expected; the names seen there were {seen:?}");
     }
 
     pub fn at(&self, pin: Pin) -> [i32; 2] {
-        let [left, top, ..] = self.body();
-        [left + pin.mid[0], top + pin.mid[1]]
+        let [.., right, bottom] = self.body();
+        [right + pin.mid[0], bottom + pin.mid[1]]
     }
 
     /// Pins the open panel.
@@ -344,7 +346,7 @@ impl Rig {
     /// The row "Show more" / "Show less".
     pub fn more(&self) -> [i32; 2] {
         let [.., right, bottom] = self.body();
-        [right - 20, bottom - 15]
+        [right - 60, bottom - 22]
     }
 
     /// The mouse goes away until the dock is off the screen.
@@ -379,12 +381,12 @@ fn objects() -> [u32; 3] {
 
 #[test]
 #[ignore = "acceptance"]
-fn p1_1_the_pin_is_in_the_upper_left_of_the_header_and_at_least_24_px() {
+fn p1_1_the_pin_is_in_the_lower_right_corner_and_at_least_24_px() {
     let mut r = Rig::new(1.0, false);
     r.open(0);
     let Pin { area: [x, y, w, h], .. } = r.find_pin(PIN);
     assert!(w >= 24 && h >= 24, "point 1.1: a click area of at least 24 x 24 px expected, seen {w} x {h}");
-    assert!(x >= 0 && x <= 24 && y >= 0 && y <= 20, "point 1.1: in the upper left corner expected, seen at {x},{y} of the panel");
+    assert!(x + w <= 0 && x + w >= -24 && y + h <= 0 && y + h >= -20, "point 1.1: in the lower right corner expected, seen at {x},{y} from it");
 }
 
 #[test]
@@ -520,7 +522,7 @@ fn p1_4_it_goes_with_chip_full_screen_screen_and_temperatures_off() {
             "another scale of its screen" => set(|s| s.screens = Some(vec![Screen { scale: 1.5, ..first }, second])),
             "its screen gone" => set(|s| s.screens = Some(vec![second])),
             _ => {
-                r.glass.parts.heat = false;
+                r.glass.chip(false);
                 set(|s| s.signs = Some(Signs { heat: None, ..signs(true, 14) }));
             }
         }
@@ -606,7 +608,7 @@ fn p1_7_a_click_on_the_header_or_a_gauge_does_nothing() {
             r.pin();
         }
         let was @ [left, top, right, bottom] = r.body();
-        for at in [[left + pin.area[0] + pin.area[2] + 30, top + pin.mid[1]], [(left + right) / 2 + 30, (top + bottom) / 2]] {
+        for at in [[left + 120, top + 20], [(left + right) / 2 + 30, (top + bottom) / 2]] {
             r.click(at);
             r.run(300);
             assert!(near(r.body(), was, 1), "point 1.7: nothing happens at {at:?}: {was:?} then {:?}", r.body());

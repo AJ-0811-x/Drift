@@ -2,16 +2,15 @@
 use crate::{
     claude, com,
     draw::Picture,
-    face::{Act, Artist, Face, Press, BRIEF},
+    face::{Act, Artist, Face, Press, PIECES},
     ical::link,
-    now::{Arrived, Call, News, Now, Timer, Times, Uses, Waiting, HANGS},
+    now::{Arrived, Back, Call, Music, News, Now, Timer, Times, Uses, Waiting, HANGS},
     own::{self, Own},
-    overlay::Overlay,
     place::{Hooks, Place},
-    show::{Below, Form, On, Show, Thing},
+    show::{self, Below, Form, On, Show, Thing},
     speak::{self, Said, SAID},
-    stage::Stage,
-    watch::{choose_call_tab, deaf, in_browser, in_sight, meet, tidy, window_id, windows as open_windows, Battery, Ears, Microphone, Muted, Search, Seen, Tab, Watch, PAGE},
+    stage::{Stage, GAP},
+    watch::{choose_call_tab, deaf, in_browser, in_front, in_sight, meet, tidy, window_id, windows as open_windows, owner, still, Battery, Ears, Microphone, Muted, Search, Seen, Tab, Watch, PAGE},
     Settings,
 };
 use drift_engine::Beat;
@@ -24,7 +23,7 @@ use std::{
     time::Instant,
 };
 use windows::{
-    core::{w, Error, Result, GUID, HSTRING, PCWSTR, PWSTR},
+    core::{w, Error, Result, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
@@ -41,25 +40,25 @@ use windows::{
             Accessibility::*,
             Controls::*,
             HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-            Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+            Input::KeyboardAndMouse::{GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON},
             Shell::ShellExecuteW,
             WindowsAndMessaging::*,
         },
     },
 };
 
-/// How long the volume and the like show, and the end of a timer.
+/// How long a word about the battery shows, and the end of a timer.
 const NEWS: u64 = 1600;
 const TIME_UP: u64 = 5000;
-/// So many frames the bars are drawn by us and by the compositor.
-const BOTH: u8 = 3;
-/// So many frames pass until the compositor has really taken its bars away.
-const BACK: u8 = 2;
-/// GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS. With this Windows tells about the brightness as it does about the battery, without WMI.
-const BRIGHTNESS: GUID = GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb);
 /// ms from a message about another window to the look at all of them, because such messages come in crowds.
 const LOOK: u64 = 50;
 const LATER: u64 = 600;
+/// A T3 Code that comes to the front later than this after the click came for another reason.
+const START: u64 = 15_000;
+/// ms until the cross that has just come under the mouse can be pressed.
+const SETTLES: u64 = 300;
+/// ms between two looks at Esc while a piece is open.
+const KEYS: u64 = 50;
 
 /// What a source changes. It runs on the thread of the island.
 pub type Change = Box<dyn FnOnce(&mut Core) + Send>;
@@ -88,6 +87,8 @@ pub enum Heard {
     Left,
     Down,
     Up,
+    /// The right button.
+    Menu,
     /// The screen or how Windows moves things may be another one.
     Screen,
     /// Another window is in front now, or one moved.
@@ -96,9 +97,6 @@ pub enum Heard {
     Title,
     Charger(bool),
     Battery(u8),
-    Brightness(u8),
-    /// Something about a window of Explorer.
-    Copying(isize),
     /// Explorer started again.
     Explorer,
 }
@@ -117,7 +115,7 @@ static EXPLORER: LazyLock<u32> = LazyLock::new(|| unsafe { RegisterWindowMessage
 
 unsafe extern "system" fn on_message(window: HWND, message: u32, a: WPARAM, b: LPARAM) -> LRESULT {
     // A click has its own place: before a tap of a finger no move of the mouse has to be told.
-    if matches!(message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
+    if matches!(message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP) {
         hear(Heard::Mouse([b.0 as i16 as i32, (b.0 >> 16) as i16 as i32]));
     }
     match message {
@@ -126,13 +124,13 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, a: WPARAM, b: L
         WM_MOUSELEAVE => hear(Heard::Left),
         WM_LBUTTONDOWN => hear(Heard::Down),
         WM_LBUTTONUP => hear(Heard::Up),
+        WM_RBUTTONUP => hear(Heard::Menu),
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => hear(Heard::Screen),
         WM_POWERBROADCAST => {
             if let Some(new) = (a.0 as u32 == PBT_POWERSETTINGCHANGE).then(|| (b.0 as *const POWERBROADCAST_SETTING).as_ref()).flatten() {
                 match new.PowerSetting {
                     GUID_ACDC_POWER_SOURCE => hear(Heard::Charger(new.Data[0] == 0)),
                     GUID_BATTERY_PERCENTAGE_REMAINING => hear(Heard::Battery(new.Data[0])),
-                    BRIGHTNESS => hear(Heard::Brightness(new.Data[0])),
                     _ => {}
                 }
             }
@@ -268,8 +266,18 @@ pub struct Core {
     pub now: Now,
     times: Times,
     pub watch: Watch,
-    /// What the watcher last heard: whether a question waits, and the week.
-    pub claude: (bool, Option<(u8, u64)>),
+    /// What was last read: the agents, and the week.
+    pub claude: (Vec<claude::Agent>, claude::Limits),
+    /// The watcher told it, so an empty list means that there is nobody.
+    pub known: bool,
+    /// The meetings until tomorrow evening, for the dock. None until a calendar was read.
+    pub calendar: Option<Vec<crate::now::Meeting>>,
+    /// They are read only while this is there.
+    reads: Option<Arc<()>>,
+    /// The chats that clicks have opened, and since when they waited. What is read next may not know yet that they were seen.
+    opened: Vec<(String, u64)>,
+    /// The window before that click, until T3 Code is in front.
+    from: Option<Back>,
     /// Who is working is read only while this is there.
     looks: Option<Arc<()>>,
     battery: Battery,
@@ -279,11 +287,13 @@ pub struct Core {
     pub deaf: Option<Ears>,
     /// It was turned off during a call, so the end of the call turns it on again.
     for_call: bool,
-    /// The watcher of Claude runs: only once somebody switched it on.
-    watching: bool,
     pub settings: Settings,
+    /// Windows did not hide the island from a shared screen, although the person wants that.
+    exposed: bool,
     /// What the own buttons do.
     own: Vec<Own>,
+    /// What plays, also when it does not show here.
+    song: Option<Music>,
     /// Somebody uses the microphone, or a browser the camera, but it is no call yet. When a browser gets another title, it can become one.
     maybe: bool,
     /// Looks for a call behind other tabs, what it found last, and whether there was a call already: what is left of one is no new one.
@@ -318,6 +328,13 @@ pub struct Core {
     motion: bool,
     /// Where the mouse is in the window, and whether its button is held.
     mouse: Option<[i32; 2]>,
+    /// Since when the mouse lies on the piece.
+    rested: u64,
+    /// Esc is being watched.
+    keys: bool,
+    /// The menu of the right button is open.
+    menu: bool,
+    pub pick: Option<crate::Pick>,
     /// How wide the piece over a title bar was that the mouse opened. All of it still belongs to the island then.
     piece: i32,
     held: Option<Act>,
@@ -330,11 +347,6 @@ pub struct Core {
     /// It is on its way to something.
     moves: bool,
     frame: Option<(Picture, Canvas)>,
-    overlay: Option<Overlay>,
-    /// The compositor moves the bars, since so many frames.
-    playing: Option<u8>,
-    /// Frames until it may move, because the compositor has to give the bars back first.
-    wait: u8,
     /// So many pictures in a row could not be shown.
     failed: usize,
     over: bool,
@@ -351,27 +363,83 @@ impl Core {
     }
 
     pub fn show_claude(&mut self) {
-        (self.now.waiting, self.now.week) = if self.settings.claude { self.claude } else { (false, None) };
+        let (agents, [_, week]) = if self.settings.claude { self.claude.clone() } else { Default::default() };
+        (self.now.agents, self.now.week) = (agents, week);
         self.now.team.take_if(|_| !self.settings.claude);
         self.stale = true;
+    }
+
+    /// What the watcher read.
+    pub fn agents(&mut self, all: Vec<claude::Agent>, left: claude::Limits) {
+        if self.reads.is_none() && !self.test {
+            return; // switched off while this was on its way
+        }
+        (self.claude, self.known) = ((all, left), true);
+        let agents = &mut self.claude.0;
+        self.opened.retain(|(chat, since)| agents.iter().any(|a| (&a.id, a.since) == (chat, *since)));
+        for a in agents.iter_mut() {
+            a.seen |= self.opened.iter().any(|(chat, since)| (&a.id, a.since) == (chat, *since));
+        }
+        self.show_claude();
+    }
+
+    /// What it knows, for the widgets of the dock.
+    pub fn told(&mut self, songs: bool) -> crate::Told {
+        if self.watch.songs != songs {
+            self.watch.songs = songs;
+            self.watch.set(&self.settings, &self.tell, self.test);
+            self.song.take_if(|_| self.watch.music.is_none());
+        }
+        let (claude, calendar) = (self.reads.is_some(), self.settings.on && self.settings.meeting);
+        let (agents, limits) = if claude { self.claude.clone() } else { Default::default() };
+        // The link of a meeting can have its password in it, and no widget needs it.
+        let bare = |all: &Vec<crate::now::Meeting>| all.iter().map(|m| crate::now::Meeting { join: None, ..m.clone() }).collect();
+        let timer = self.now.timer.as_ref().map(|t| crate::Running { end: t.end, paused: t.paused, whole: t.whole });
+        let song = self.song.as_ref().filter(|_| songs).map(Music::bare);
+        crate::Told { reads: [claude, calendar], agents: (claude && self.known).then_some(agents), limits, meetings: self.calendar.as_ref().filter(|_| calendar).map(bare), timer, song }
+    }
+
+    /// Something else plays, or nothing any more. A widget can want it also when it does not show here.
+    pub fn song(&mut self, new: Option<Music>) {
+        self.now.music = new.clone().filter(|_| self.settings.on && self.settings.music);
+        self.song = new;
+    }
+
+    pub fn press(&mut self, which: usize) {
+        self.now.time = drift_common::now();
+        let runs = self.now.timer.as_ref().is_some_and(|t| t.left(self.now.time) > 0);
+        match which {
+            0 => self.act(Act::Back),
+            1 => self.act(Act::Play),
+            2 => self.act(Act::Next),
+            3 if runs => self.act(Act::Pause),
+            _ => {}
+        }
+    }
+
+    /// The dock shows the time, or it does not any more.
+    pub fn clock(&mut self, shown: bool) {
+        (self.now.clock, self.stale) = (shown, true);
     }
 
     pub fn news(&mut self, news: News) {
         // Over a title bar everything goes quickly, because the person needs the place.
         let up = news == News::TimeUp;
-        // Claude's news and a new version have a cross, and stay their time also over a title bar.
-        let cross = matches!(news, News::Finished(_) | News::Asks(_) | News::Version(_));
+        // A new version has a cross, and stays its time also over a title bar.
+        let cross = matches!(news, News::Version(_));
+        // These get a cross under the mouse, so they wait for it.
+        let holds = cross || matches!(news, News::Low(_) | News::Own(..));
         let message = matches!(news, News::Message(_));
         let long = match news {
             News::TimeUp => TIME_UP,
-            News::Finished(_) | News::Own(..) | News::Message(_) => 5000,
-            News::Asks(_) | News::Version(_) => 8000,
+            News::Own(..) | News::Message(_) => 5000,
+            News::Version(_) => 8000,
             _ => NEWS,
         };
         let time = if self.below != Below::Bar || cross || message { long } else { NEWS };
         (self.now.news, self.stale) = (Some(news), true);
         self.show.news(self.ms(), time, if message { Some(Thing::Messages) } else { up.then_some(Thing::Timer) });
-        if cross {
+        if holds {
             self.show.hold();
         }
         if message {
@@ -389,8 +457,8 @@ impl Core {
             self.held = None;
         }
         (self.now.messages, self.stale) = (all, true);
-        // Who talks, or watches something over the whole screen, sees only the number. An end of a timer and Claude's news stay.
-        let busy = self.form == Form::News && matches!(self.now.news, Some(News::TimeUp | News::Finished(_) | News::Asks(_)));
+        // Who talks, or watches something over the whole screen, sees only the number. The end of a timer stays.
+        let busy = self.form == Form::News && matches!(self.now.news, Some(News::TimeUp));
         if let Some(came) = came.filter(|_| !busy && !self.talks && !running(&self.now.call) && self.below != Below::Full) {
             self.news(News::Message(came));
         }
@@ -432,8 +500,11 @@ impl Core {
         self.motion = settings.motion || animations();
         self.watch.set(&settings, &self.tell, self.test);
         let (n, s) = (&mut self.now, &settings);
+        self.song.take_if(|_| self.watch.music.is_none());
         if !(s.on && s.music) {
             n.music = None;
+        } else if n.music.is_none() {
+            n.music = self.song.clone();
         }
         // A timer that runs was started by the person: a switch does not throw it away.
         if !s.on {
@@ -441,6 +512,7 @@ impl Core {
         }
         if !(s.on && s.meeting) {
             n.meetings.clear();
+            self.calendar = None;
         }
         if !(s.on && s.call) {
             self.times = Times::default();
@@ -452,25 +524,37 @@ impl Core {
                 self.show.close();
             }
         }
-        n.battery_first = s.clock_battery;
-        if !s.claude && matches!(n.news, Some(News::Finished(_) | News::Asks(_))) || !s.versions && matches!(n.news, Some(News::Version(_))) {
+        if !s.versions && matches!(n.news, Some(News::Version(_))) {
             n.news = None;
             self.show.close();
         }
-        n.copying = self.watch.copying.as_mut().and_then(|c| c.look());
         (self.show.off, self.show.details) = (!settings.on, settings.details);
         if !settings.on {
             (self.microphone, self.deaf) = (None, None); // nothing is left that could show it
         }
-        // shortcut: switched off it goes on running until the next start; a way to end it when that is felt
-        if !self.test && !self.watching && settings.on && settings.claude {
-            self.watching = true;
-            crate::claude::watch(self.tell.clone());
+        if !self.test && self.reads.is_some() != (settings.on && settings.claude) {
+            (self.claude, self.known) = Default::default();
+            (self.now.back, self.from) = (None, None);
+            self.reads = (settings.on && settings.claude).then(|| {
+                let tell = self.tell.clone();
+                claude::watch(move |all, used| _ = tell.tell(move |core| core.agents(all, used)))
+            });
         }
         self.settings = settings;
+        self.exposed = false;
+        self.hide(self.window);
+        if let Some(label) = self.tip.as_ref().map(|t| t.label) {
+            self.hide(label);
+        }
         self.own_buttons();
         self.show_claude();
         self.uses();
+    }
+
+    /// Whether others see this window of ours while the screen is shared. Windows before version 2004 shows a black area instead.
+    fn hide(&mut self, window: HWND) {
+        let _ = unsafe { SetWindowDisplayAffinity(window, if self.settings.hidden { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) };
+        self.exposed |= self.settings.hidden && !hides(window);
     }
 
     /// A list that is not ours: no buttons. One that another program holds just now: the buttons stay, until it can be read.
@@ -596,6 +680,7 @@ impl Core {
         let time = self.now.time;
         match (act, &mut self.now.timer) {
             (Act::End, _) => self.now.timer = None,
+            (Act::Hide, _) => self.put_away(self.form),
             (Act::Close, _) => {
                 if let (Some(News::Version(version)), Some(versions)) = (&self.now.news, &self.watch.versions) {
                     versions.hide(version.clone());
@@ -633,7 +718,9 @@ impl Core {
                     });
                 }
             }
-            (Act::Tools, _) => {
+            // A screen reader presses it without a mouse, and the tools close at once without one.
+            (Act::Sign, _) if self.mouse.is_none() => self.microphone = None,
+            (Act::Tools | Act::Sign, _) => {
                 self.show.click();
                 self.ask_deaf();
             }
@@ -669,10 +756,23 @@ impl Core {
                     messages.clear(None);
                 }
             }
-            (Act::Window, _) => {
-                if let Some(copying) = &self.now.copying {
-                    front(HWND(copying.window as _));
+            (Act::Chat(chat), _) => {
+                // Gone meanwhile: then nothing opens. Without a link neither, so it does not count as seen.
+                let agent = self.now.agents.iter().find(|a| claude::mark(&a.id) == chat).map(|a| (a.id.clone(), a.since));
+                if let Some((agent, link)) = agent.and_then(|a| claude::link(&a.0).or(self.test.then(String::new)).map(|link| (a, link))) {
+                    if !self.test {
+                        self.from = in_front().filter(|w| !w.2).map(|(window, title, _)| Back { window, owner: owner(window), title, since: drift_common::now() });
+                        open(link);
+                    }
+                    self.looked(agent);
                 }
+                self.show.close();
+            }
+            (Act::Return, _) => {
+                if let Some(back) = self.now.back.take().filter(|b| !self.test && still(b)) {
+                    front(HWND(back.window as _));
+                }
+                self.show.close();
             }
             (Act::Timer, Some(t)) if t.left(time) > 0 => self.show.open(Thing::Timer),
             (Act::Timer, _) => self.timer(5 * 60), // none, or one that has ended
@@ -704,18 +804,91 @@ impl Core {
         self.stale = true;
     }
 
+    /// The person has seen that this one waits. Its piece of the line stays.
+    fn looked(&mut self, agent: (String, u64)) {
+        self.opened.push(agent);
+        let (all, week) = std::mem::take(&mut self.claude);
+        self.agents(all, week);
+    }
+
+    /// The cross of a piece. Nothing ends with it: a call goes on, music plays on, and nobody gets muted.
+    fn put_away(&mut self, form: Form) {
+        match form {
+            Form::Large(Thing::Needs) | Form::Small(Thing::Needs, _) => {
+                if let Some(agent) = self.now.needs().map(|a| (a.id.clone(), a.since)) {
+                    self.looked(agent);
+                }
+            }
+            Form::Large(Thing::Back) | Form::Small(Thing::Back, _) => self.now.back = None,
+            Form::Large(thing) | Form::Small(thing, _) => self.now.close(thing),
+            _ => {}
+        }
+        self.show.leave();
+        self.stale = true;
+    }
+
+    /// The menu of the right button. It waits for the person, so it has a thread of its own.
+    fn menu(&mut self) {
+        if self.test || self.menu {
+            return;
+        }
+        let form = self.form;
+        let cross = self.stage.face().buttons.iter().find(|b| matches!(b.act, Act::Hide | Act::Close | Act::End | Act::Clear));
+        let cross = match form {
+            Form::Tools | Form::Chart => Some((Act::Hide, "Close".to_string())),
+            _ => cross.filter(|_| self.pressed()).map(|b| (b.act, b.name.clone())),
+        };
+        let lines = lines(cross, self.pick.as_ref().and_then(|_| switch(form, self.now.news.as_ref())), self.pick.is_some());
+        if lines.is_empty() {
+            return;
+        }
+        self.menu = true;
+        let tell = self.tell.clone();
+        std::thread::spawn(move || {
+            let chosen = choose(&lines);
+            tell.tell(move |core| {
+                core.menu = false;
+                match chosen.map(|n| lines[n].1) {
+                    Some(Choice::Cross(Act::Hide)) => core.put_away(form),
+                    Some(Choice::Cross(act)) => core.act(act),
+                    Some(Choice::Off(off)) => {
+                        core.pick(Some(off));
+                        core.show.close();
+                        core.show.leave();
+                    }
+                    Some(Choice::Settings) => core.pick(None),
+                    None => {}
+                }
+            });
+        });
+    }
+
+    /// Writing a file and starting a program must not stop what moves.
+    fn pick(&self, off: Option<fn(&mut Settings)>) {
+        if let Some(pick) = self.pick.clone() {
+            std::thread::spawn(move || pick(off));
+        }
+    }
+
     /// Which button is at this place of the window.
     fn button(&self, [x, y]: [i32; 2]) -> Option<Act> {
         let (_, [left, top]) = self.stage.hit(self.seconds(), x as f32, y as f32);
         let (x, y) = (x - left as i32, y - top as i32);
         let on = |[bx, by, w, h]: [i32; 4]| x >= bx && x < bx + w && y >= by && y < by + h;
-        let buttons = matches!(self.form, Form::Large(_) | Form::News | Form::Tools | Form::Chart).then(|| &self.stage.face().buttons)?;
-        buttons.iter().find(|b| on(b.area)).map(|b| b.act)
+        let buttons = self.pressed().then(|| &self.stage.face().buttons)?;
+        // The pill grows when the cross comes, so it could lie under a mouse that aimed at the arrow.
+        let young = self.ms() < self.rested + SETTLES;
+        buttons.iter().find(|b| on(b.area) && !(young && b.act == Act::Hide)).map(|b| b.act)
+    }
+
+    /// Its buttons can be pressed. On other small ones a click opens the large one.
+    fn pressed(&self) -> bool {
+        matches!(self.form, Form::Large(_) | Form::News | Form::Tools | Form::Chart | Form::Small(Thing::Needs | Thing::Back, _))
     }
 
     /// An opened card has signs instead of words. What they mean stands in a small label of Windows when the mouse rests on them.
     fn label(&mut self) {
-        let over = self.mouse.filter(|_| matches!(self.form, Form::Large(_)) && self.held.is_none()).map(|[x, y]| {
+        let over = self.mouse.filter(|_| matches!(self.form, Form::Large(_) | Form::Chart | Form::Small(Thing::Needs | Thing::Back, _)) && self.held.is_none()).map(|[x, y]| {
             let (_, [left, top]) = self.stage.hit(self.seconds(), x as f32, y as f32);
             let (f, [left, top]) = (self.stage.face(), [left as i32, top as i32]);
             let on = |[bx, by, w, h]: [i32; 4]| (bx..bx + w).contains(&(x - left)) && (by..by + h).contains(&(y - top));
@@ -725,6 +898,9 @@ impl Core {
         });
         if self.tip.is_none() && over.is_some() {
             self.tip = Tip::new(self.window, self.artist.px(300.0)).ok();
+            if let Some(label) = self.tip.as_ref().map(|t| t.label) {
+                self.hide(label);
+            }
         }
         if let Some(tip) = &mut self.tip {
             tip.say(over.unwrap_or_default());
@@ -733,11 +909,16 @@ impl Core {
 
     fn on(&self, [x, y]: [i32; 2]) -> On {
         let (on, [left, top]) = self.stage.hit(self.seconds(), x as f32, y as f32);
-        // The way from the edge of the screen to the pill belongs to it, and so does the edge above the tiny piece.
-        let above = self.show.catches() && (y as f32) < top && x as f32 >= left && (x as f32) < self.stage.w as f32 - left;
-        let above = above || (self.show.catches() && y < self.artist.px(BRIEF) && (x - self.stage.w / 2).abs() < self.piece / 2);
-        let edge = matches!(self.form, Form::Tiny(_) | Form::Line) && y == 0 && (x - self.stage.w / 2).abs() < self.artist.px(EDGE);
-        if on == On::Nothing && (above || edge) { On::Main } else { on }
+        let (from_middle, edge) = ((x - self.stage.w / 2).abs(), matches!(self.form, Form::Tiny(_) | Form::Line));
+        // The way from the edge of the screen down to the piece belongs to it.
+        let above = self.form != Form::Away && y < self.gap().min(top as i32) && if edge { from_middle < self.artist.px(EDGE) } else { x as f32 >= left && (x as f32) < self.stage.w as f32 - left };
+        let above = above || (self.show.catches() && y < self.artist.px(GAP + PIECES) && from_middle < self.piece / 2);
+        if on == On::Nothing && above { On::Main } else { on }
+    }
+
+    /// How much of the gap above it catches the mouse. Over the title bar of a window only the last row of the screen: the rest is the window's.
+    fn gap(&self) -> i32 {
+        if self.below == Below::Free || self.show.catches() { self.artist.px(GAP) } else { 1 }
     }
 
     fn hear(&mut self, what: Heard) {
@@ -765,21 +946,15 @@ impl Core {
                     self.act(act);
                 }
             }
-            Heard::Charger(plugged) => self.power(self.settings.battery, |b, now| b.source(now, plugged)),
+            Heard::Menu => self.menu(),
+            Heard::Charger(plugged) => self.battery.plugged = plugged,
             Heard::Battery(percent) => {
-                self.now.battery = Some(percent);
-                self.power(self.settings.battery, |b, _| b.level(percent));
-            }
-            Heard::Brightness(percent) => self.power(self.settings.brightness, |b, now| b.brightness(now, percent)),
-            Heard::Copying(window) => {
-                if let Some(copies) = self.watch.copying.as_mut().filter(|c| c.about(window)) {
-                    (self.now.copying, self.stale) = (copies.look(), true);
+                (self.now.battery, self.stale) = (Some(percent), true);
+                if let Some(news) = self.battery.level(percent).filter(|_| self.settings.on && self.settings.battery) {
+                    self.news(news);
                 }
             }
-            Heard::Explorer => {
-                self.watch.copying = None; // it listened to the old one
-                self.set(self.settings.clone());
-            }
+            Heard::Explorer => self.set(self.settings.clone()),
             Heard::Screen => {
                 (self.motion, self.stale) = (self.settings.motion || animations(), true);
                 let place = Place::now();
@@ -807,16 +982,26 @@ impl Core {
                 }
                 if other {
                     self.page();
+                    self.way_back();
                 }
             }
             Heard::Title => self.page(),
         }
     }
 
-    fn power(&mut self, wanted: bool, change: impl FnOnce(&mut Battery, u64) -> Option<News>) {
-        let ms = self.ms();
-        if let Some(news) = change(&mut self.battery, ms).filter(|_| self.settings.on && wanted) {
-            self.news(news);
+    /// Another window came to the front. The way back is there once T3 Code is, and it is no longer needed when the person went on by themselves.
+    fn way_back(&mut self) {
+        match in_front() {
+            Some((_, _, true)) => {
+                if let Some(from) = self.from.take().filter(|f| drift_common::now() < f.since + START) {
+                    (self.now.back, self.stale) = (Some(Back { since: drift_common::now(), ..from }), true);
+                }
+            }
+            Some(_) => (self.now.back, self.stale) = (None, true),
+            None => {}
+        }
+        if self.now.back.as_ref().is_some_and(|b| !still(b)) {
+            (self.now.back, self.stale) = (None, true);
         }
     }
 
@@ -824,6 +1009,9 @@ impl Core {
     fn update(&mut self) {
         let (ms, seconds) = (self.ms(), self.seconds());
         self.now.time = drift_common::now();
+        if self.exposed {
+            self.now.nameless();
+        }
         self.times.forget(self.now.call.as_ref(), self.now.time);
         if self.now.call.as_ref().is_none_or(|c| c.over > 0 && c.over + HANGS <= self.now.time) {
             // After a call nobody has to remember that it was turned off for it. Muted before or without one, it stays off.
@@ -847,9 +1035,9 @@ impl Core {
             }
         }
         self.stale |= self.due.is_some_and(|t| t <= ms);
+        self.now.forget();
         let mut running = self.now.running();
-        let order = self.settings.order();
-        running.sort_by_key(|t| order.iter().position(|o| o == t));
+        show::sort(&mut running);
         // A film can end on this screen while the person works on another one, and nobody tells. So everything new asks again.
         let again = self.hooks.is_none() && self.settings.on || self.below == Below::Full && self.stale;
         if again || self.look.is_some_and(|t| t <= ms) {
@@ -857,9 +1045,25 @@ impl Core {
         }
         // The mouse can stand still while the drop below it changes.
         let on = self.mouse.map_or(On::Nothing, |at| self.on(at));
+        let under = on != On::Nothing;
+        if under != self.now.under {
+            (self.now.under, self.rested, self.stale) = (under, ms, true);
+        }
         self.show.mouse(ms, on);
         let press = self.mouse.and_then(|at| self.button(at)).map(|act| (act, self.held == Some(act)));
-        self.show.waiting = self.now.waiting;
+        self.show.music = self.now.plays();
+        // An opened piece goes with Esc, or with a click somewhere else. Both are only noticed: the program in front gets them as always.
+        let open = matches!(self.form, Form::Large(_) | Form::Tools | Form::Chart) && !self.test;
+        if open {
+            let down = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0 as i32) } != 0;
+            let (esc, click) = (down(VK_ESCAPE), [VK_LBUTTON, VK_RBUTTON].map(down).contains(&true));
+            // The first look only empties what was pressed before.
+            if self.keys && !self.menu && (esc || click && self.mouse.is_none()) {
+                self.show.leave();
+            }
+        }
+        self.keys = open;
+        self.show.tell(ms, self.now.told());
         let form = self.show.step(ms, &running, self.below);
         // The readable piece goes back to the number.
         if matches!(form, Form::Brief(..)) && !self.show.tells(ms) && matches!(self.now.news, Some(News::Message(_))) {
@@ -885,15 +1089,6 @@ impl Core {
             let _ = unsafe { SetWindowPos(self.window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
         }
         let main: Option<Face> = self.artist.main(form, &self.now, press);
-        let bars = |f: &Face| (f.bars, f.picture.w);
-        if self.playing.is_some() && (form != self.form || main.as_ref().map(bars) != Some(bars(self.stage.face()))) {
-            self.still();
-            self.wait = BACK;
-        }
-        if self.wait > 0 {
-            (self.wait, self.stale, self.moves) = (self.wait - 1, true, true);
-            return;
-        }
         (self.press, self.stale) = (press, false);
         self.due = self.now.tick(form).map(|t| ms + t);
         self.piece = match form {
@@ -902,32 +1097,20 @@ impl Core {
             _ => self.piece,
         };
         let second = match form {
+            // A call and a timer have the sign of the second one in them.
+            Form::Small(Thing::Call | Thing::Timer, _) => None,
             Form::Small(_, Some(t)) => Some(self.artist.beside(t, &self.now)),
+            Form::Tools if self.show.music => Some(self.artist.beside(Thing::Music, &self.now)),
             _ => None,
         };
-        if form == Form::Chart {
-            self.room(main.as_ref());
-        }
         // A game has the screen for itself at once.
-        self.stage.show(seconds, form, main, second, self.motion && self.below != Below::Full);
+        self.stage.show(seconds, main, second, self.motion && self.below != Below::Full);
         self.form = form;
         self.moves = true;
     }
 
-    /// The chart needs a larger window than everything else. Its middle stays where it is.
-    fn room(&mut self, face: Option<&Face>) {
-        let before = self.stage.w;
-        if self.stage.room(face) {
-            self.frame = None;
-            self.mouse.iter_mut().for_each(|[x, _]| *x += (self.stage.w - before) / 2);
-        }
-    }
-
     /// Shows one frame while it moves.
     fn draw(&mut self) -> Result<()> {
-        if self.form != Form::Chart && self.stage.rests(self.seconds()) {
-            self.room(None);
-        }
         let (time, [w, h], frame) = (self.seconds(), [self.stage.w, self.stage.h], self.frame.take());
         let rests = self.stage.rests(time);
         self.moves = !rests;
@@ -936,7 +1119,6 @@ impl Core {
             self.label();
         }
         if rests && self.form == Form::Away {
-            self.still();
             let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
             return Ok(());
         }
@@ -944,31 +1126,13 @@ impl Core {
             Some(frame) => frame,
             None => (Picture::new(w, h), Canvas::new(w, h)?),
         };
-        // At rest the compositor moves the bars, but only if somebody wants to see things move. For some frames both are there, so nothing blinks.
-        let lively = self.motion || self.mouse.is_some();
-        let bars = self.stage.bars(time).filter(|b| rests && b.plays && lively && !self.stale);
-        let alone = bars.is_some() && self.playing.is_some_and(|frames| frames >= BOTH);
-        self.stage.draw(time, if lively { time } else { 0.0 }, !alone, &mut p);
+        self.stage.draw(time, &mut p);
         self.catch(time, &mut p);
         let at = [(self.place.area[0] + self.place.area[2] - w) / 2, self.place.area[1]];
         canvas.show(self.window, at, &p)?;
         if !unsafe { IsWindowVisible(self.window) }.as_bool() {
             unsafe { SetWindowPos(self.window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)? };
         }
-        match (bars, &mut self.playing) {
-            (Some(_), Some(frames)) => *frames = frames.saturating_add(1),
-            (Some(bars), None) => {
-                if self.overlay.is_none() {
-                    self.overlay = Some(Overlay::new(self.window)?);
-                }
-                if let Some(o) = &self.overlay {
-                    o.play(&bars, time)?;
-                }
-                self.playing = Some(0);
-            }
-            (None, _) => self.still(),
-        }
-        self.moves |= bars.is_some() && !alone;
         if self.moves {
             self.frame = Some((p, canvas));
         }
@@ -980,33 +1144,28 @@ impl Core {
         let (_, [left, top]) = self.stage.hit(self.seconds(), 0.0, 0.0);
         let [x, y] = [(self.place.area[0] + self.place.area[2] - self.stage.w) / 2 + left as i32, self.place.area[1] + top as i32];
         let f = self.stage.face();
-        let large = matches!(self.form, Form::Large(_) | Form::Tools | Form::Chart);
         let said = (self.form != Form::Away).then(|| Said {
             tell: self.tell.clone(),
             window: self.window.0 as isize,
             says: f.says.clone(),
             area: [x, y, f.picture.w, f.picture.h],
-            buttons: f.buttons.iter().filter(|_| large).map(|b| (b.name.clone(), [x + b.area[0], y + b.area[1], b.area[2], b.area[3]], b.act)).collect(),
+            buttons: f.buttons.iter().filter(|_| self.pressed() && self.form != Form::News).map(|b| (b.name.clone(), [x + b.area[0], y + b.area[1], b.area[2], b.area[3]], b.act)).collect(),
         });
         if let Ok(mut all) = SAID.lock() {
             *all = said;
         }
     }
 
-    fn still(&mut self) {
-        if let (Some(_), Some(o)) = (self.playing.take(), &self.overlay) {
-            o.stop();
-        }
-    }
-
     /// Nearly clear pixels, which nobody sees, but the mouse is caught by them.
     fn catch(&self, time: f64, p: &mut Picture) {
         let (_, [left, top]) = self.stage.hit(time, 0.0, 0.0);
-        let areas = match self.form {
-            Form::Tiny(_) | Form::Line => [(1, p.w / 2 - self.artist.px(EDGE)), (0, 0)],
-            _ if self.show.catches() => [(top as i32, left as i32), (self.artist.px(BRIEF), (p.w - self.piece) / 2)],
-            _ => return,
+        let from = match self.form {
+            Form::Away => return,
+            Form::Tiny(_) | Form::Line => p.w / 2 - self.artist.px(EDGE),
+            _ => left as i32,
         };
+        let before = if self.show.catches() { self.artist.px(GAP + PIECES) } else { 0 };
+        let areas = [(self.gap().min(top as i32), from), (before, (p.w - self.piece) / 2)];
         for (high, from) in areas {
             for y in 0..high.min(p.h) {
                 for x in from.max(0)..(p.w - from).min(p.w) {
@@ -1024,7 +1183,69 @@ impl Core {
         let ms = self.ms();
         let show = self.show.next(ms).into_iter().chain(self.look).chain(self.due).map(|t| t.saturating_sub(ms));
         let time = drift_common::now();
-        show.chain(self.now.next().into_iter().chain(self.times.next(self.now.time)).map(|t| t.saturating_sub(time))).min()
+        let settles = (self.now.under && ms < self.rested + SETTLES).then(|| self.rested + SETTLES - ms);
+        let soon = self.keys.then_some(KEYS).into_iter().chain(settles);
+        show.chain(self.now.next().into_iter().chain(self.times.next(self.now.time)).map(|t| t.saturating_sub(time))).chain(soon).min()
+    }
+}
+
+/// What a line of the menu does.
+#[derive(Clone, Copy)]
+enum Choice {
+    Cross(Act),
+    Off(fn(&mut Settings)),
+    Settings,
+}
+
+/// The switch of the kind that shows. None: there is none, because the person started it.
+fn switch(form: Form, news: Option<&News>) -> Option<fn(&mut Settings)> {
+    let off: fn(&mut Settings) = match (form, news) {
+        (Form::News, Some(News::Low(_))) => |s| s.battery = false,
+        (Form::News, Some(News::Version(_))) => |s| s.versions = false,
+        (Form::News, Some(News::Message(_))) => |s| s.messages = false,
+        (Form::Large(thing) | Form::Small(thing, _) | Form::Brief(thing, _) | Form::Tiny(thing), _) => match thing {
+            Thing::Call => |s| s.call = false,
+            Thing::Meeting => |s| s.meeting = false,
+            Thing::Music => |s| s.music = false,
+            Thing::Privacy => |s| s.privacy = false,
+            Thing::Messages => |s| s.messages = false,
+            Thing::Needs => |s| s.claude = false,
+            Thing::Timer | Thing::Back => return None,
+        },
+        _ => return None,
+    };
+    Some(off)
+}
+
+/// Never more than three.
+fn lines(cross: Option<(Act, String)>, off: Option<fn(&mut Settings)>, settings: bool) -> Vec<(String, Choice)> {
+    let cross = cross.map(|(act, name)| (name, Choice::Cross(act)));
+    let off = off.map(|off| ("Don't show this again".into(), Choice::Off(off)));
+    [cross, off, settings.then(|| ("Island settings".into(), Choice::Settings))].into_iter().flatten().collect()
+}
+
+/// Shows the menu at the mouse, and waits. Windows closes it with Esc or a click beside it only when a window of ours is in front.
+fn choose(lines: &[(String, Choice)]) -> Option<usize> {
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let (front, mut at) = (GetForegroundWindow(), POINT::default());
+        GetCursorPos(&mut at).ok()?;
+        let owner = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), PCWSTR::null(), WS_POPUP, at.x, at.y, 0, 0, None, None, None, None).ok()?;
+        let chosen = CreatePopupMenu().map_or(0, |menu| {
+            for (i, (name, _)) in lines.iter().enumerate() {
+                let _ = AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(name));
+            }
+            let _ = SetForegroundWindow(owner);
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, owner, None).0;
+            let _ = DestroyMenu(menu);
+            chosen
+        });
+        // Who clicked on another window wants that one.
+        if GetForegroundWindow() == owner {
+            let _ = SetForegroundWindow(front);
+        }
+        let _ = DestroyWindow(owner);
+        (chosen as usize).checked_sub(1)
     }
 }
 
@@ -1081,6 +1302,17 @@ impl Tip {
     }
 }
 
+/// What Windows says itself: it leaves this window out of pictures of the screen, or makes it black there.
+fn hides(window: HWND) -> bool {
+    let mut how = 0;
+    unsafe { GetWindowDisplayAffinity(window, &mut how) }.is_ok() && how != WDA_NONE.0
+}
+
+/// Others see the island that runs, whoever started it. Windows tells that to every program.
+pub fn exposed() -> bool {
+    unsafe { FindWindowW(w!("DriftIsland"), None) }.is_ok_and(|w| !hides(w))
+}
+
 fn window(test: bool) -> Result<HWND> {
     unsafe {
         let class = if test { w!("DriftIsland test") } else { w!("DriftIsland") };
@@ -1113,20 +1345,26 @@ pub fn run(settings: Settings, test: bool, all: Sender<Change>, changes: Receive
         now: Now::default(),
         times: Times::default(),
         watch: Watch::default(),
-        claude: (false, None),
+        claude: Default::default(),
+        known: false,
+        calendar: None,
+        reads: None,
+        opened: vec![],
+        from: None,
         looks: None,
         battery: Battery::default(),
         microphone: None,
         deaf: None,
         for_call: false,
-        watching: false,
         settings: Settings::default(),
         own: vec![],
+        song: None,
         maybe: false,
         search: None,
         tab: None,
         had: false,
         refused: false,
+        exposed: false,
         talks: false,
         meet: None,
         button: None,
@@ -1145,7 +1383,12 @@ pub fn run(settings: Settings, test: bool, all: Sender<Change>, changes: Receive
         look: None,
         later: None,
         motion: false,
-        mouse: None, piece: 0,
+        mouse: None,
+        rested: 0,
+        keys: false,
+        menu: false,
+        pick: None,
+        piece: 0,
         held: None,
         press: None,
         tip: None,
@@ -1153,9 +1396,6 @@ pub fn run(settings: Settings, test: bool, all: Sender<Change>, changes: Receive
         due: None,
         moves: false,
         frame: None,
-        overlay: None,
-        playing: None,
-        wait: 0,
         failed: 0,
         over: false,
     };
@@ -1164,7 +1404,7 @@ pub fn run(settings: Settings, test: bool, all: Sender<Change>, changes: Receive
     let mut beat = Beat::default();
     tidy();
     core.set(settings);
-    for what in [GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, BRIGHTNESS] {
+    for what in [GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING] {
         let _ = unsafe { RegisterPowerSettingNotification(HANDLE(window.0), &what, DEVICE_NOTIFY_WINDOW_HANDLE) }; // goes with the window
     }
     loop {
@@ -1228,9 +1468,81 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_has_at_most_three_lines_and_switches_off_only_the_kind_that_shows() {
+        let all = Settings { meeting: true, messages: true, ..Settings::default() };
+        let after = |form, news: Option<News>| {
+            switch(form, news.as_ref()).map(|off| {
+                let mut s = all.clone();
+                off(&mut s);
+                [s.call, s.meeting, s.music, s.privacy, s.messages, s.claude, s.battery, s.versions].iter().position(|on| !on).unwrap()
+            })
+        };
+        let things = [Thing::Call, Thing::Meeting, Thing::Music, Thing::Privacy, Thing::Messages, Thing::Needs];
+        for (i, thing) in things.into_iter().enumerate() {
+            assert_eq!([after(Form::Large(thing), None), after(Form::Small(thing, None), Some(News::Low(4)))], [Some(i); 2], "{thing:?}");
+        }
+        assert_eq!((after(Form::News, Some(News::Low(4))), after(Form::News, Some(News::Version("2".into())))), (Some(6), Some(7)));
+        for form in [Form::Line, Form::Tools, Form::Chart, Form::Large(Thing::Timer), Form::Small(Thing::Back, None)] {
+            assert_eq!(after(form, None), None, "{form:?}");
+        }
+        let names = |cross: bool, off, settings| lines(cross.then(|| (Act::Hide, "Close".into())), off, settings).into_iter().map(|l| l.0).collect::<Vec<_>>();
+        assert_eq!(names(true, switch(Form::Large(Thing::Call), None), true), ["Close", "Don't show this again", "Island settings"]);
+        assert_eq!(names(false, None, true), ["Island settings"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn the_cross_only_hides_a_call_until_it_changes() {
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
+        island.invent("free");
+        island.invent("call");
+        let wait = || std::thread::sleep(Duration::from_secs(1));
+        wait();
+        ask(&island, |core| core.mouse = Some([core.stage.w / 2, core.artist.px(10.0)]));
+        wait();
+        assert!(ask(&island, |core| core.form == Form::Large(Thing::Call) && core.stage.face().buttons.iter().any(|b| b.act == Act::Hide)));
+        ask(&island, |core| {
+            core.act(Act::Hide);
+            core.mouse = None;
+        });
+        wait();
+        assert!(ask(&island, |core| core.form == Form::Line && core.microphone.is_none() && !core.now.muted && core.now.call.as_ref().is_some_and(|c| c.over == 0)));
+        ask(&island, |core| {
+            core.now.call.as_mut().unwrap().quiet = Some(true);
+            core.stale = true;
+        });
+        wait();
+        assert!(ask(&island, |core| matches!(core.form, Form::Small(Thing::Call, _))));
+    }
+
+    #[test]
+    #[ignore]
+    fn windows_gives_a_click_on_every_button_to_the_island() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WindowFromPoint};
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
+        island.invent("free");
+        island.invent("call");
+        let wait = || std::thread::sleep(Duration::from_secs(1));
+        wait();
+        ask(&island, |core| core.mouse = Some([core.stage.w / 2, core.artist.px(10.0)]));
+        wait();
+        let all = ask(&island, |core| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(core.window, &mut r) }.unwrap();
+            let hit = |x: i32, y: i32| unsafe { WindowFromPoint(POINT { x: r.left + x, y: r.top + y }) } == core.window;
+            let face = core.stage.face();
+            let left = (core.stage.w - face.picture.w) / 2;
+            let on = |[x, y, w, h]: [i32; 4]| hit(left + x + w / 2, core.artist.px(GAP) + y + h / 2);
+            face.buttons.iter().map(|b| (b.name.clone(), on(b.area))).chain([("the line".into(), hit(core.stage.w / 2, core.artist.px(10.0)))]).collect::<Vec<_>>()
+        });
+        println!("{all:?}");
+        assert!(all.len() > 1 && all.iter().all(|b| b.1), "{all:?}");
+    }
+
+    #[test]
     #[ignore]
     fn during_a_game_the_island_listens_for_its_end_so_that_the_line_comes_back() {
-        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
         island.invent("full");
         ask(&island, |_| ());
         assert!(ask(&island, |core| core.hooks.is_some() && core.form == Form::Away));
@@ -1242,19 +1554,43 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn the_widgets_hear_of_music_that_does_not_show_here_and_stop_the_timer() {
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
+        island.invent("free");
+        let heard = ask(&island, |core| {
+            let quiet = (core.told(false).song, core.watch.music.is_some());
+            core.told(true);
+            core.song(Some(Music { title: "Night Drive".into(), playing: true, ..Music::default() }));
+            (quiet, core.told(true).song.map(|s| s.title), core.watch.music.is_some(), core.now.music.is_some())
+        });
+        assert_eq!(heard, ((None, false), Some("Night Drive".into()), true, false), "a widget has it, the island stays quiet");
+        assert!(ask(&island, |core| core.told(false).song.is_none() && core.watch.music.is_none() && core.song.is_none()), "nobody wants it any more");
+        assert!(island.told(false).unwrap().timer.is_none());
+        island.press(3);
+        island.timer(300);
+        let runs = || island.told(false).unwrap().timer.unwrap();
+        assert!(runs().paused.is_none() && runs().whole == 300_000);
+        island.press(3);
+        assert!(runs().paused.is_some_and(|left| (298_000..=300_000).contains(&left)));
+        island.press(3);
+        assert!(runs().paused.is_none());
+    }
+
+    #[test]
+    #[ignore]
     fn over_a_title_bar_a_click_beside_the_piece_goes_to_the_window_below() {
-        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
         island.invent("bar");
         island.timer(252);
         std::thread::sleep(Duration::from_secs(1));
         // Windows gives a click to the island where its picture is not wholly clear.
         let (form, beside, caught, wide, piece) = ask(&island, |core| {
             let (time, mut p) = (core.seconds(), Picture::new(core.stage.w, core.stage.h));
-            core.stage.draw(time, 0.0, true, &mut p);
+            core.stage.draw(time, &mut p);
             core.catch(time, &mut p);
             let caught: Vec<i32> = (0..p.h).map(|y| (0..p.w).filter(|x| p.px[(y * p.w + x) as usize] != 0).count() as i32).collect();
             let left = core.stage.hit(time, 0.0, 0.0).1[0] as i32;
-            (core.form, core.on([left - core.artist.px(20.0), 0]), caught, core.stage.w - 2 * left + core.artist.px(30.0), core.artist.px(BRIEF))
+            (core.form, core.on([left - core.artist.px(20.0), 0]), caught, core.stage.w - 2 * left + core.artist.px(30.0), core.artist.px(GAP + PIECES))
         });
         assert!(matches!(form, Form::Brief(..)) && beside == On::Nothing, "{form:?} {beside:?}");
         assert!(caught[0] > 0 && caught.iter().all(|n| *n <= wide), "{caught:?} {wide}");
@@ -1262,16 +1598,15 @@ mod tests {
         // A pill can be narrower than the piece it came from. The mouse at the end of the piece must not lose it, or it opens again and again.
         ask(&island, |core| {
             core.now.timer = None;
-            (core.claude, core.now.waiting) = ((true, None), true);
             core.now.uses.microphone = Some("Camera".into());
             core.stale = true;
         });
         std::thread::sleep(Duration::from_secs(1));
         ask(&island, |core| {
             let left = core.stage.hit(core.seconds(), 0.0, 0.0).1[0] as i32;
-            core.mouse = Some([core.stage.w - left - 2, 2]);
+            core.mouse = Some([core.stage.w - left - 2, core.artist.px(GAP + PIECES / 2.0)]);
         });
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(700)); // over a title bar it waits 400 ms
         let mut seen = vec![];
         for _ in 0..40 {
             seen.push(ask(&island, |core| core.form));
@@ -1283,7 +1618,7 @@ mod tests {
     #[test]
     #[ignore]
     fn while_nothing_can_be_shown_it_tries_less_and_less_often() {
-        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
         island.invent("free"); // whatever the person has open
         ask(&island, |core| core.stage.w = 0); // a picture without a width fails, as every picture may on a locked screen
         island.timer(2);
@@ -1298,34 +1633,31 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn the_window_grows_for_the_chart_and_goes_back() {
-        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+    fn the_list_opens_from_the_tools_and_goes_without_the_mouse() {
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
         island.invent("free");
         island.invent("team");
         std::thread::sleep(Duration::from_millis(300));
-        let before = ask(&island, |core| [core.stage.w, core.stage.h]);
         ask(&island, |core| {
             let ms = core.ms();
             core.show.mouse(ms, On::Main);
             core.show.click();
             core.act(Act::Chart);
         });
-        let (mut largest, mut shown, start) = ([0; 2], false, Instant::now());
-        while start.elapsed() < Duration::from_secs(3) {
-            let (size, chart, failed) = ask(&island, |core| ([core.stage.w, core.stage.h], core.form == Form::Chart, core.failed));
-            assert_eq!(failed, 0);
+        let (mut shown, start) = (false, Instant::now());
+        while start.elapsed() < Duration::from_secs(2) {
+            let (fits, chart, failed) = ask(&island, |core| (core.stage.face().picture.w <= core.stage.w && core.stage.face().picture.h <= core.stage.h, core.form == Form::Chart, core.failed));
+            assert!(fits && failed == 0);
             shown |= chart;
-            largest = [0, 1].map(|i| largest[i].max(size[i]));
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(shown && largest[0] > before[0], "{before:?} {largest:?}");
-        assert_eq!(ask(&island, |core| ([core.stage.w, core.stage.h], core.form == Form::Chart)), (before, false), "the mouse is not on it, so it closes");
+        assert!(shown && ask(&island, |core| core.form != Form::Chart), "the mouse is not on it, so it closes");
     }
 
     #[test]
     #[ignore]
     fn a_timer_that_got_one_more_minute_after_its_end_tells_the_new_end_too() {
-        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
         island.invent("full");
         let told = || ask(&island, |core| core.now.timer.as_ref().is_some_and(|t| t.told));
         island.timer(1);
@@ -1344,7 +1676,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_message_does_not_push_away_the_end_of_a_timer() {
-        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
         island.invent("free");
         let came = || Some(Arrived { id: "a".into(), place: "#harbour".into(), from: String::new() });
         island.timer(1);
@@ -1360,7 +1692,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_click_on_a_program_clears_its_number_and_leaves_the_others() {
-        let island = Island::start(Settings { music: false, copying: false, ..Settings::default() }, true).unwrap();
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
         let waits = |id: &str| Waiting { id: id.into(), name: id.into(), icon: None, number: 2 };
         let all = vec![waits("a"), waits("b")];
         let left = ask(&island, move |core| {
@@ -1380,6 +1712,94 @@ mod tests {
         assert!(!held(vec![waits("b")], vec![waits("a"), waits("b")]), "another program stands there now");
     }
 
+    #[test]
+    #[ignore]
+    fn windows_hides_every_window_of_the_island_until_the_person_switches_that_off() {
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
+        island.invent("free");
+        island.invent("agents=1");
+        std::thread::sleep(Duration::from_secs(1));
+        // The label comes only when the mouse rests on a card.
+        ask(&island, |core| {
+            core.mouse = Some([core.stage.w / 2, core.artist.px(20.0)]);
+            core.label();
+        });
+        let hides = || ask(&island, |core| {
+            let mut all = vec![core.window];
+            all.extend(core.tip.iter().map(|t| t.label));
+            let of = |w: HWND| {
+                let mut how = 0;
+                unsafe { GetWindowDisplayAffinity(w, &mut how) }.unwrap();
+                how
+            };
+            (all.len(), all.into_iter().map(of).collect::<Vec<_>>())
+        });
+        assert_eq!(hides(), (2, vec![WDA_EXCLUDEFROMCAPTURE.0; 2]), "on at first");
+        island.set(Settings { music: false, hidden: false, ..Settings::default() });
+        assert_eq!(hides(), (2, vec![WDA_NONE.0; 2]));
+        island.set(Settings { music: false, ..Settings::default() });
+        assert_eq!(hides(), (2, vec![WDA_EXCLUDEFROMCAPTURE.0; 2]));
+        let name = || ask(&island, |core| {
+            core.update();
+            core.now.agents[0].name.clone()
+        });
+        assert_eq!(name(), "Website");
+        ask(&island, |core| core.hide(HWND::default())); // here Windows refuses
+        assert_eq!(name(), "Claude", "others can see it, so it names no project");
+    }
+
+    #[test]
+    #[ignore]
+    fn the_sign_of_a_muted_microphone_works_without_a_mouse_too() {
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
+        island.invent("free");
+        island.invent("agents=1");
+        let press = |mouse: Option<[i32; 2]>| {
+            ask(&island, |core| {
+                core.microphone = Some(crate::watch::invented_off(&core.tell));
+                core.stale = true;
+            });
+            std::thread::sleep(Duration::from_secs(1));
+            ask(&island, move |core| {
+                assert!(core.now.muted && core.stage.face().buttons.iter().any(|b| b.act == Act::Sign), "{:?}", core.form);
+                core.mouse = mouse.map(|_| [core.stage.w / 2, core.artist.px(10.0)]);
+                core.update();
+                core.act(Act::Sign);
+                core.update();
+                (core.now.muted, core.form)
+            })
+        };
+        let (muted, form) = press(None);
+        assert!(!muted && form != Form::Tools, "{form:?}");
+        assert_eq!(press(Some([0; 2])), (true, Form::Tools), "a click with the mouse only shows the button");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_question_stays_until_it_was_pressed_and_then_only_the_line_says_it() {
+        let island = Island::start(Settings { music: false, ..Settings::default() }, true).unwrap();
+        island.invent("free");
+        island.invent("agents=1");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(matches!(ask(&island, |core| core.form), Form::Small(Thing::Needs, _)), "the question shows");
+        std::thread::sleep(Duration::from_secs(7));
+        assert_eq!(ask(&island, |core| core.form), Form::Line, "it folds after 6 s");
+        assert!(ask(&island, |core| core.now.agents.iter().any(|a| a.does == crate::claude::Does::Needs)), "and the line still says it");
+        ask(&island, |core| core.act(Act::Chat(claude::mark("0"))));
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(ask(&island, |core| core.form), Form::Line);
+        assert!(ask(&island, |core| core.now.agents.iter().any(|a| a.does == crate::claude::Does::Needs)), "and it still waits for an answer");
+        let again = ask(&island, |core| {
+            core.opened.clear();
+            core.act(Act::Chat(claude::mark("0")));
+            core.opened.len()
+        });
+        assert_eq!(again, 1, "the line opens the chat that was looked at, too");
+        island.invent("nothing");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(ask(&island, |core| core.now.agents.is_empty() && core.form == Form::Line));
+    }
+
     /// A real message through Windows and its way to the pop-up. TRIAL = a program that sends one with the title "#demo"
     /// by the sender ID and takes it away after 10 s. Only on a desktop that nobody sees.
     #[test]
@@ -1387,7 +1807,7 @@ mod tests {
     fn a_message_pops_up_then_counts_then_goes_with_the_notification() {
         let (Ok(trial), Ok(id)) = (std::env::var("TRIAL"), std::env::var("ID")) else { return println!("no TRIAL") };
         let source = crate::Source { id, name: "Trial".into(), words: "other, DEMO".into() };
-        let island = Island::start(Settings { messages: true, sources: vec![source], music: false, copying: false, claude: false, ..Settings::default() }, false).unwrap();
+        let island = Island::start(Settings { messages: true, sources: vec![source], music: false, claude: false, ..Settings::default() }, false).unwrap();
         std::thread::sleep(Duration::from_secs(1));
         let start = Instant::now();
         let mut sent = std::process::Command::new(trial).args(["try", "reg"]).env("TITLE", "#demo").env("HOLD", "10000").spawn().unwrap();

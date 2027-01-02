@@ -1,14 +1,23 @@
 //! The free widgets: which ones there are, and where each one is on the screens of now. `glass::free` shows them.
-pub mod editor;
-pub mod gallery;
+pub mod edit;
+pub mod library;
+pub mod live;
+pub mod menu;
 mod pen;
+mod piece;
 pub mod place;
+pub mod sheet;
+pub mod sign;
+pub mod size;
 pub mod tile;
 pub mod toast;
 
-use crate::{glass::Screen, heat::Heat};
+use crate::{draw::Picture, glass::Screen, heat::Heat, news::News, signs};
 use drift_common::{Desk, Res};
 use serde_json::{json, Value};
+use sheet::Sheet;
+use sign::Sign;
+use tile::{Size, Tile};
 
 /// The empty strip at the sides and at the top, and the one below that the dock needs. In points, for a screen at 100 %.
 const EDGE: f32 = 16.0;
@@ -35,20 +44,174 @@ pub struct Home {
     pub by: [f32; 2],
 }
 
+/// What one widget shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Card {
+    Heat(Tile),
+    News(Sheet),
+}
+
+impl Card {
+    /// One from the library, which says its kind and its size.
+    pub fn fresh(said: &Value, heat: &Heat, long: bool) -> Option<Card> {
+        let size = Size::read(&said["size"])?;
+        if said["kind"] == "temperatures" {
+            return Some(Card::Heat(Tile::fresh(size, heat)));
+        }
+        let kind = sheet::KINDS.into_iter().find(|(_, key, ..)| said["kind"] == *key)?.0;
+        Some(Card::News(Sheet::fresh(kind, size, long)))
+    }
+
+    /// None for what this program does not know: another kind, another size.
+    pub fn read(entry: &Value) -> Option<Card> {
+        if entry["kind"] == "temperatures" { Tile::read(entry).map(Card::Heat) } else { Sheet::read(entry).map(Card::News) }
+    }
+
+    pub fn write(&self, entry: &mut Value) {
+        match self {
+            Card::Heat(tile) => tile.write(entry),
+            Card::News(sheet) => sheet.write(entry),
+        }
+    }
+
+    pub fn size(&self) -> Size {
+        match self {
+            Card::Heat(tile) => tile.size,
+            Card::News(sheet) => sheet.size,
+        }
+    }
+
+    pub fn resize(&mut self, size: Size) {
+        match self {
+            Card::Heat(tile) => tile.size = size,
+            Card::News(sheet) => sheet.size = size,
+        }
+    }
+
+    /// The largest that it can be pulled to. Timer and Battery say so little that a higher one would be empty.
+    pub fn most(&self) -> Size {
+        let low = matches!(self, Card::News(Sheet { kind: sheet::Kind::Timer | sheet::Kind::Battery, .. }));
+        Size(size::MOST, if low { Size::MEDIUM.1 } else { size::MOST })
+    }
+
+    /// Its name in the file, and the one for people.
+    pub fn kind(&self) -> [&'static str; 2] {
+        match self {
+            Card::Heat(_) => ["temperatures", "Temperatures"],
+            Card::News(sheet) => [sheet.names().0, sheet.names().1],
+        }
+    }
+
+    /// Everything in its picture that changes.
+    pub fn key(&self, heat: &Heat, news: &News, quiet: bool) -> (String, Option<Vec<Option<i32>>>) {
+        match self {
+            Card::Heat(tile) => tile.key(heat, quiet),
+            Card::News(sheet) => sheet.key(news),
+        }
+    }
+
+    pub fn draw(&self, heat: &Heat, news: &News, light: bool, scale: f32, quiet: bool) -> Picture {
+        match self {
+            Card::Heat(tile) => tile.draw(heat, light, scale, quiet),
+            Card::News(sheet) => sheet.draw(news, light, scale),
+        }
+    }
+
+    /// The number in the bar. Empty when there is nothing to tell: then only its sign stands there.
+    fn pin(&self, heat: &Heat, news: &News) -> (String, piece::Ink) {
+        match self {
+            Card::Heat(tile) => tile.pin(heat),
+            Card::News(sheet) => sheet.pin(news),
+        }
+    }
+
+    /// The same number for the bar itself.
+    pub fn bar(&self, n: u64, heat: &Heat, news: &News) -> signs::Pin {
+        match self {
+            Card::Heat(tile) => {
+                let (text, value, zone, name) = tile.bar(heat);
+                signs::Pin { n, sign: Sign::Temperatures, text, value, zone, name }
+            }
+            Card::News(sheet) => {
+                let (text, zone) = sheet.bar(news);
+                let name = sheet.says(news, &text);
+                signs::Pin { n, sign: sheet.sign(), text, value: sheet.plays(news), zone, name }
+            }
+        }
+    }
+
+    /// It tells what others should not read while the screen is shared.
+    pub fn private(&self) -> bool {
+        matches!(self, Card::News(sheet) if sheet.private())
+    }
+
+    /// The news without names, for when Windows does not hide it. None when it shows no names.
+    pub fn without_names(&self, news: &News) -> Option<News> {
+        match self {
+            Card::News(sheet) if sheet.private() => Some(sheet.without_names(news)),
+            _ => None,
+        }
+    }
+
+    /// Which news it needs: what Claude does, the calendars, what plays, and the timer or the battery.
+    pub fn wants(&self) -> [bool; 4] {
+        use sheet::Kind::*;
+        match self {
+            Card::Heat(_) => [false; 4],
+            Card::News(sheet) => [matches!(sheet.kind, Agents | Limit), sheet.kind == Today, sheet.kind == Music, matches!(sheet.kind, Timer | Battery)],
+        }
+    }
+
+    /// What a click here does, in points from its left upper corner. None: there is no button.
+    pub fn press(&self, at: [f32; 2], news: &News) -> Option<live::Press> {
+        match self {
+            Card::Heat(_) => None,
+            Card::News(sheet) => sheet.press(at, news),
+        }
+    }
+
+    /// It needs the clock every second.
+    pub fn runs(&self, news: &News) -> bool {
+        matches!(self, Card::News(sheet) if live::runs(sheet.kind, news))
+    }
+
+    /// It can stand in the bar too.
+    pub fn for_bar(&self) -> bool {
+        !matches!(self, Card::News(Sheet { kind: sheet::Kind::Battery, .. }))
+    }
+}
+
 /// What this program can show of an entry of the file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
     pub n: u64,
-    pub tile: tile::Tile,
+    pub card: Card,
     /// In front of the other windows, and not on the wallpaper.
     pub top: bool,
     pub home: Home,
 }
 
+/// A number in the bar. It remembers where it stood on the desktop, if it ever did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pin {
+    pub n: u64,
+    pub card: Card,
+    pub home: Option<Home>,
+}
+
+/// The way back after the last change.
+#[derive(Clone, Debug)]
+pub enum Undo {
+    /// These were taken out, each with its place in the row.
+    Gone(Vec<(usize, Value)>),
+    /// This one was like that.
+    Was(Value),
+}
+
 const FAR: [[&str; 2]; 2] = [["left", "right"], ["top", "bottom"]];
 
 impl Home {
-    fn read(v: &Value) -> Option<Home> {
+    pub fn read(v: &Value) -> Option<Home> {
         let side = |n: usize| {
             let edge = v[["x", "y"][n]][0].as_str()?;
             let by = v[["x", "y"][n]][1].as_f64().filter(|by| by.abs() < 1e5)? as f32;
@@ -103,17 +266,23 @@ pub fn keyed(screens: &[Screen], known: &[drift_engine::Screen]) -> Vec<(String,
 
 /// None for what this program does not know: another kind, another size, a home that says nothing. That stays in the file.
 pub fn shown(entry: &Value) -> Option<Shown> {
-    if entry["kind"] != "temperatures" {
+    if entry["bar"] == true {
         return None;
     }
-    Some(Shown { n: entry["n"].as_u64()?, tile: tile::Tile::read(entry)?, top: entry["top"] == true, home: Home::read(&entry["home"])? })
+    Some(Shown { n: entry["n"].as_u64()?, card: Card::read(entry)?, top: entry["top"] == true, home: Home::read(&entry["home"])? })
+}
+
+fn pin(entry: &Value) -> Option<Pin> {
+    (entry["bar"] == true).then_some(())?;
+    Some(Pin { n: entry["n"].as_u64()?, card: Card::read(entry)?, home: Home::read(&entry["home"]) })
 }
 
 /// The one widget that says that HWiNFO is off: the biggest of those that want degrees. The others stay quiet.
 /// Only ask with widgets that have a place now, or it may be one that nobody sees.
 pub fn teller(all: &[Shown], heat: &Heat) -> Option<u64> {
-    let off = all.iter().filter(|w| w.tile.off(heat));
-    off.max_by_key(|w| (w.tile.size, std::cmp::Reverse(w.n))).map(|w| w.n)
+    let off = all.iter().filter(|w| matches!(&w.card, Card::Heat(tile) if tile.off(heat)));
+    let large = |w: &Shown| w.card.size().0 as u32 * w.card.size().1 as u32;
+    off.max_by_key(|w| (large(w), std::cmp::Reverse(w.n))).map(|w| w.n)
 }
 
 /// The file with the widgets. While it cannot be read nothing is shown and nothing is saved, or all widgets in it would be lost.
@@ -139,6 +308,11 @@ impl Store {
         Ok(self.desk()?.widgets.iter().filter_map(shown).collect())
     }
 
+    /// The numbers in the bar, in the order of the file.
+    pub fn pins(&mut self) -> Res<Vec<Pin>> {
+        Ok(self.desk()?.widgets.iter().filter_map(pin).collect())
+    }
+
     /// Changes the widgets and saves them. After an error everything is as it was, here and in the file.
     fn change<T>(&mut self, how: impl FnOnce(&mut Desk) -> Res<T>) -> Res<T> {
         let mut new = self.desk()?.clone();
@@ -149,22 +323,66 @@ impl Store {
     }
 
     /// Adds a widget and gives back its number. `moved` are the homes of those that make room for it: both or nothing.
-    pub fn add(&mut self, tile: &tile::Tile, home: &Home, moved: &[(u64, Home)]) -> Res<u64> {
+    pub fn add(&mut self, card: &Card, home: &Home, moved: &[(u64, Home)]) -> Res<u64> {
         self.change(|desk| {
             let n = next(desk);
-            let mut entry = json!({"n": n, "kind": "temperatures", "top": false, "home": home.json()});
-            tile.write(&mut entry);
+            let mut entry = json!({"n": n, "top": false, "home": home.json()});
+            card.write(&mut entry);
             desk.widgets.push(entry);
             settle(desk, moved)?;
             Ok(n)
         })
     }
 
-    /// What it shows, whether it is in front, and the homes that change with its size.
-    pub fn set(&mut self, n: u64, tile: &tile::Tile, top: bool, moved: &[(u64, Home)]) -> Res<()> {
+    /// Adds a number to the bar and gives back the one of the widget.
+    pub fn pin(&mut self, card: &Card) -> Res<u64> {
+        self.change(|desk| {
+            let n = next(desk);
+            let mut entry = json!({"n": n, "top": false, "bar": true});
+            card.write(&mut entry);
+            desk.widgets.push(entry);
+            Ok(n)
+        })
+    }
+
+    /// Off the desktop and into the bar. Its size and its home stay in the file.
+    pub fn to_bar(&mut self, n: u64) -> Res<Undo> {
         self.change(|desk| {
             let entry = find(desk, n)?;
-            tile.write(entry);
+            let was = entry.clone();
+            entry["bar"] = true.into();
+            Ok(Undo::Was(was))
+        })
+    }
+
+    /// The line about the temperatures, that were in the bar until now, was closed. It never comes again.
+    pub fn told(&mut self) -> Res<()> {
+        self.change(|desk| {
+            desk.rest.insert("told".into(), true.into());
+            Ok(())
+        })
+    }
+
+    pub fn is_told(&mut self) -> bool {
+        self.desk().is_ok_and(|desk| desk.rest.get("told") == Some(&true.into()))
+    }
+
+    /// Out of the bar and onto the desktop.
+    pub fn to_desk(&mut self, n: u64, card: &Card, home: &Home) -> Res<Undo> {
+        self.change(|desk| {
+            let entry = find(desk, n)?;
+            let was = entry.clone();
+            card.write(entry);
+            (entry["bar"], entry["home"]) = (false.into(), home.json());
+            Ok(Undo::Was(was))
+        })
+    }
+
+    /// What it shows, whether it is in front, and the homes that change with its size.
+    pub fn set(&mut self, n: u64, card: &Card, top: bool, moved: &[(u64, Home)]) -> Res<()> {
+        self.change(|desk| {
+            let entry = find(desk, n)?;
+            card.write(entry);
             entry["top"] = top.into();
             settle(desk, moved)
         })
@@ -175,21 +393,47 @@ impl Store {
         self.change(|desk| settle(desk, homes))
     }
 
-    /// Takes it out. Gives back the entry and where it stood, for `undo`.
-    pub fn remove(&mut self, n: u64) -> Res<(usize, Value)> {
+    /// Takes it out. What comes back is for `undo`.
+    pub fn remove(&mut self, n: u64) -> Res<Undo> {
         self.change(|desk| {
             let at = desk.widgets.iter().position(|entry| entry["n"] == n).ok_or(GONE)?;
-            Ok((at, desk.widgets.remove(at)))
+            Ok(Undo::Gone(vec![(at, desk.widgets.remove(at))]))
         })
     }
 
-    /// It gets a new number when one that came later has its number.
-    pub fn undo(&mut self, (at, mut entry): (usize, Value)) -> Res<()> {
+    /// Takes all of them out. Those that only a later version knows stay.
+    pub fn clear(&mut self) -> Res<Undo> {
         self.change(|desk| {
-            if desk.widgets.iter().any(|w| w["n"] == entry["n"]) {
-                entry["n"] = next(desk).into();
+            let (known, other): (Vec<_>, Vec<_>) = std::mem::take(&mut desk.widgets).into_iter().enumerate().partition(|(_, w)| shown(w).is_some() || pin(w).is_some());
+            desk.widgets = other.into_iter().map(|(_, w)| w).collect();
+            if known.is_empty() { Err(GONE.into()) } else { Ok(Undo::Gone(known)) }
+        })
+    }
+
+    /// One gets a new number when another that came later has its number. A kind that is in the bar by now is not there twice.
+    pub fn undo(&mut self, back: Undo) -> Res<()> {
+        self.change(|desk| {
+            let once = |desk: &mut Desk, entry: &Value| {
+                if entry["bar"] == true {
+                    desk.widgets.retain(|w| w["bar"] != true || w["kind"] != entry["kind"]);
+                }
+            };
+            match back {
+                Undo::Gone(all) => {
+                    for (at, mut entry) in all {
+                        once(desk, &entry);
+                        if desk.widgets.iter().any(|w| w["n"] == entry["n"]) {
+                            entry["n"] = next(desk).into();
+                        }
+                        desk.widgets.insert(at.min(desk.widgets.len()), entry);
+                    }
+                }
+                Undo::Was(entry) => {
+                    once(desk, &entry);
+                    let n = entry["n"].as_u64().ok_or(GONE)?;
+                    *find(desk, n)? = entry;
+                }
             }
-            desk.widgets.insert(at.min(desk.widgets.len()), entry);
             Ok(())
         })
     }
@@ -215,7 +459,7 @@ mod tests {
     use super::*;
     use drift_common::{save_desk, saved_desk};
 
-    const M: [f32; 2] = [352.0, 168.0];
+    const M: [f32; 2] = [328.0, 156.0];
 
     /// The place of one alone.
     fn placed(home: &Home, screens: &[(String, Screen)]) -> Option<[i32; 4]> {
@@ -249,8 +493,8 @@ mod tests {
         for scale in [1.0, 1.5, 2.0] {
             let px = |v: f32| (v * scale) as i32;
             let screens = [("one".to_string(), screen([-px(1920.0), 0, 0, px(1080.0)], scale))];
-            assert_eq!(placed(&home([true, false], [40.0, 200.0]), &screens), Some([-px(392.0), px(200.0), px(352.0), px(168.0)]), "from the right, at {scale}");
-            assert_eq!(placed(&home([false, true], [40.0, 100.0]), &screens), Some([-px(1880.0), px(812.0), px(352.0), px(168.0)]), "from the bottom, at {scale}");
+            assert_eq!(placed(&home([true, false], [40.0, 200.0]), &screens), Some([-px(368.0), px(200.0), px(328.0), px(156.0)]), "from the right, at {scale}");
+            assert_eq!(placed(&home([false, true], [40.0, 100.0]), &screens), Some([-px(1880.0), px(824.0), px(328.0), px(156.0)]), "from the bottom, at {scale}");
         }
     }
 
@@ -274,7 +518,7 @@ mod tests {
         let home = home([false, false], [1500.0, 800.0]);
         let on = |area: [i32; 4], scale: f32| placed(&home, &[("one".to_string(), screen(area, scale))]);
         let before = on([0, 0, 1920, 1080], 1.0);
-        assert_eq!(on([0, 0, 1280, 720], 1.0), Some([912, 464, 352, 168]), "as far as it can go");
+        assert_eq!(on([0, 0, 1280, 720], 1.0), Some([936, 476, 328, 156]), "as far as it can go");
         assert_eq!(on([0, 0, 300, 200], 1.0), None, "too small for it, so it waits");
         assert_eq!(on([0, 0, 1920, 1080], 1.0), before);
     }
@@ -301,19 +545,60 @@ mod tests {
         assert_eq!(store.desk().unwrap().widgets.iter().map(|w| shown(w).is_some()).collect::<Vec<_>>(), [true, false, false, false]);
 
         let s = screen([0, 0, 1920, 1080], 1.0);
-        store.moved(&[(1, Home::of("two", "Screen 2", &s, [100, 90, 352, 168]))]).unwrap();
+        store.moved(&[(1, Home::of("two", "Screen 2", &s, [100, 90, 328, 156]))]).unwrap();
         let mut now: Value = serde_json::from_slice(&std::fs::read(dir.join("widgets.json")).unwrap()).unwrap();
         assert_eq!(now["widgets"][0]["home"], json!({"screen": "two", "name": "Screen 2", "x": ["left", 100.0], "y": ["top", 90.0]}));
         now["widgets"][0]["home"] = all["widgets"][0]["home"].clone();
         assert_eq!(now, all, "only its home is new");
         assert!(store.moved(&[(9, home([false; 2], [0.0; 2]))]).is_err());
 
-        let mut tile = store.shown().unwrap()[0].tile.clone();
-        (tile.size, tile.values) = (tile::Size::Small, vec![tile::Chosen(8, tile::Mode::Degrees)]);
-        store.set(1, &tile, true, &[]).unwrap();
+        let Card::Heat(mut tile) = store.shown().unwrap()[0].card.clone() else { panic!("another kind") };
+        (tile.size, tile.values) = (tile::Size::SMALL, vec![tile::Chosen(8, tile::Mode::Degrees)]);
+        let card = Card::Heat(tile);
+        store.set(1, &card, true, &[]).unwrap();
         let first = &store.desk().unwrap().widgets[0];
         assert_eq!(first["values"], json!([{"k": "c", "m": "t"}, {"k": "fan", "m": "t"}]), "the strange value is still there");
-        assert_eq!((shown(first).unwrap().tile, &first["top"]), (tile, &json!(true)));
+        assert_eq!((shown(first).unwrap().card, &first["top"]), (card, &json!(true)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file as 1.2.0 wrote it, when a small one was 168 points and a large one 352. The last one has an own size, which came after it.
+    #[test]
+    fn the_widgets_of_an_older_version_stay_where_they_were() {
+        let (dir, old) = (folder("older"), |size: &str| match size { "S" => [168.0, 168.0], "M" => [352.0, 168.0], _ => [300.0, 200.0] });
+        let one = |n: u64, size: Value, x: Value, y: Value| {
+            json!({"n": n, "kind": "temperatures", "size": size, "values": [{"k": "cpu", "m": "b"}], "hour": false, "top": n == 2,
+                "home": {"screen": "one", "name": "Screen 1", "x": x, "y": y}})
+        };
+        let all = json!({"version": 1, "widgets": [
+            one(1, "S".into(), json!(["right", 16.0]), json!(["top", 16.0])), one(2, "S".into(), json!(["right", 200.0]), json!(["top", 16.0])),
+            one(3, "M".into(), json!(["right", 16.0]), json!(["top", 200.0])), one(4, json!([300, 200]), json!(["left", 40.5]), json!(["bottom", 120.0]))]});
+        std::fs::write(dir.join("widgets.json"), all.to_string()).unwrap();
+        let mut store = Store::new(&dir);
+        let shown = store.shown().unwrap();
+        assert_eq!(shown.iter().map(|w| (w.n, w.top)).collect::<Vec<_>>(), [(1, false), (2, true), (3, false), (4, false)], "every one is there");
+        let homes: Vec<_> = shown.iter().map(|w| (w.home.clone(), w.card.size().points())).collect();
+        for scale in [1.0, 1.25, 1.5] {
+            let s = screen([0, 0, 2880, 1800], scale);
+            let at: Vec<[i32; 4]> = place::layout(&homes, &[("one".into(), s)]).into_iter().map(|at| if let place::At::On(0, r) = at { r } else { panic!("{at:?}") }).collect();
+            for (w, r) in shown.iter().zip(&at) {
+                let size = all["widgets"][w.n as usize - 1]["size"].as_str().unwrap_or_default();
+                let was = w.home.on(&s, old(size));
+                // The corner that it keeps its distance to.
+                let corner = |r: &[i32; 4]| [0, 1].map(|n| if w.home.far[n] { r[n] + r[n + 2] } else { r[n] });
+                assert_eq!(corner(r), corner(&was), "{} at {scale}", w.n);
+            }
+            let apart = |a: &[i32; 4], b: &[i32; 4]| a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1];
+            assert!((0..4).all(|a| (0..a).all(|b| apart(&at[a], &at[b]))), "nothing lies over another at {scale}");
+        }
+        // The first save: one is dragged, and only that one is different after it.
+        let s = screen([0, 0, 2880, 1800], 1.5);
+        store.moved(&[(2, Home::of("one", "Screen 1", &s, [900, 600, 234, 234]))]).unwrap();
+        let mut now: Value = serde_json::from_slice(&std::fs::read(dir.join("widgets.json")).unwrap()).unwrap();
+        assert_eq!(now["widgets"][1]["home"], json!({"screen": "one", "name": "Screen 1", "x": ["left", 600.0], "y": ["top", 400.0]}));
+        now["widgets"][1]["home"] = all["widgets"][1]["home"].clone();
+        assert_eq!(now, all);
+        assert_eq!(Store::new(&dir).shown().unwrap().len(), 4, "and it can be read again");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -332,7 +617,7 @@ mod tests {
         let before = std::fs::read(dir.join("widgets.json")).unwrap();
         let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 4).open(dir.join("widgets.json")).unwrap();
         assert!(saved_desk(&dir).is_err(), "nobody can read it now, so nobody may think there are none");
-        let (mut store, tile) = (Store::new(&dir), tile::Tile::fresh(tile::Size::Small, &Heat::default()));
+        let (mut store, tile) = (Store::new(&dir), Card::Heat(Tile::fresh(Size::SMALL, &Heat::default())));
         assert!(store.shown().is_err() && store.add(&tile, &home([false; 2], [16.0; 2]), &[]).is_err(), "and nobody saves over it");
         drop(held);
         assert_eq!(std::fs::read(dir.join("widgets.json")).unwrap(), before);
@@ -345,10 +630,37 @@ mod tests {
         assert_eq!(store.shown().unwrap().iter().map(|w| w.n).collect::<Vec<_>>(), [1, 2], "back at its place in the row");
         assert_eq!(Store::new(&dir).shown(), store.shown(), "the file says the same");
         let (taken, first) = (store.remove(2).unwrap(), store.shown().unwrap()[0].clone());
-        assert_eq!(store.add(&first.tile, &first.home, &[]).unwrap(), 2);
+        assert_eq!(store.add(&first.card, &first.home, &[]).unwrap(), 2);
         store.undo(taken).unwrap();
         assert_eq!(store.shown().unwrap().iter().map(|w| w.n).collect::<Vec<_>>(), [1, 3, 2], "no number twice");
         assert_eq!(shown(&saved_desk(&dir).unwrap().widgets[0]).unwrap().home, home([true, false], [16.0, 200.5]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn into_the_bar_and_back_it_keeps_its_size_and_its_place() {
+        let dir = folder("bar");
+        std::fs::write(dir.join("widgets.json"), json!({"version": 1, "widgets": [entry(1), entry(2)]}).to_string()).unwrap();
+        let mut store = Store::new(&dir);
+        let before = store.shown().unwrap();
+        let back = store.to_bar(1).unwrap();
+        let pins = store.pins().unwrap();
+        assert_eq!((pins.len(), store.shown().unwrap()), (1, before[1..].to_vec()), "it is at one of the two, never at both");
+        assert_eq!((&pins[0].card, &pins[0].home), (&before[0].card, &Some(before[0].home.clone())));
+        assert_eq!(Store::new(&dir).pins().unwrap(), pins, "the file says the same");
+        store.undo(back).unwrap();
+        assert_eq!((store.shown().unwrap(), store.pins().unwrap()), (before.clone(), vec![]));
+
+        store.to_bar(1).unwrap();
+        let back = store.to_desk(1, &before[0].card, &before[0].home).unwrap();
+        assert_eq!((store.shown().unwrap(), store.pins().unwrap()), (before.clone(), vec![]), "the other way");
+        // Another one of its kind came into the bar before the way back.
+        let card = Card::Heat(Tile::fresh(Size::SMALL, &Heat::default()));
+        let n = store.pin(&card).unwrap();
+        assert_eq!(store.pins().unwrap(), [Pin { n, card, home: None }], "one that never stood on the desktop");
+        store.undo(back).unwrap();
+        assert_eq!(store.pins().unwrap().iter().map(|p| p.n).collect::<Vec<_>>(), [1], "a kind is there only once");
+        assert!(store.to_bar(9).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

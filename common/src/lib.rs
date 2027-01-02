@@ -140,6 +140,9 @@ mod bar {
         pub look: String,
         /// Means nothing for Glass, which always hides.
         pub autohide: bool,
+        /// Windows' own small taskbar. Means nothing for Glass either.
+        #[serde(default)]
+        pub small: bool,
         /// Glass moves also when animations are off in Windows.
         #[serde(default)]
         pub motion: bool,
@@ -149,7 +152,7 @@ mod bar {
 
     impl Default for Wish {
         fn default() -> Wish {
-            Wish { look: LOOKS[0].into(), autohide: false, motion: false, parts: Parts::default() }
+            Wish { look: LOOKS[0].into(), autohide: false, small: false, motion: false, parts: Parts::default() }
         }
     }
 

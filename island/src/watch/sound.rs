@@ -1,12 +1,12 @@
-//! The volume, and the microphone for "Mute for all apps".
-use crate::{com, now::News, window::Tell};
-use std::{any::Any, fs, path::PathBuf, sync::atomic::{AtomicU64, Ordering::Relaxed}};
+//! The sound devices, and the microphone for "Mute for all apps".
+use crate::{com, window::Tell};
+use std::{any::Any, fs, path::PathBuf};
 use windows::{
     core::{implement, w, Result, GUID, HSTRING, PCWSTR},
     Win32::{
         Foundation::{CloseHandle, PROPERTYKEY},
         Media::Audio::{
-            eCapture, eMultimedia, eRender, EDataFlow, ERole,
+            eCapture, EDataFlow, ERole,
             Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl},
             IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
             DEVICE_STATE_ACTIVE,
@@ -60,7 +60,7 @@ impl Drop for Heard {
     }
 }
 
-/// Hears from Windows when the sound goes to another device, and when one comes.
+/// Hears from Windows when it uses another microphone, and when one comes.
 #[implement(IMMNotificationClient)]
 struct Moved(Tell);
 
@@ -79,11 +79,7 @@ impl Moved {
 }
 
 impl IMMNotificationClient_Impl for Moved_Impl {
-    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
-        if (flow, role) == (eRender, eMultimedia) {
-            // Not here: Windows waits for the end of this call.
-            self.0.tell(|core| core.watch.volume.iter_mut().for_each(Volume::follow));
-        }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
         // A headset may not have been ready when it came. Now Windows begins to use it.
         if flow == eCapture { self.came() } else { Ok(()) }
     }
@@ -105,42 +101,20 @@ impl IMMNotificationClient_Impl for Moved_Impl {
     }
 }
 
-pub struct Volume {
+pub struct Devices {
     all: IMMDeviceEnumerator,
     call: IMMNotificationClient,
-    heard: Option<Heard>,
-    tell: Tell,
 }
 
-impl Volume {
-    pub fn new(tell: Tell) -> Result<Volume> {
-        let (all, call) = (devices()?, IMMNotificationClient::from(Moved(tell.clone())));
+impl Devices {
+    pub fn new(tell: Tell) -> Result<Devices> {
+        let (all, call) = (devices()?, IMMNotificationClient::from(Moved(tell)));
         unsafe { all.RegisterEndpointNotificationCallback(&call)? };
-        let mut v = Volume { all, call, heard: None, tell };
-        v.follow();
-        Ok(v)
-    }
-
-    /// Listens to the device that is used now.
-    fn follow(&mut self) {
-        self.heard = None;
-        let Ok(device) = unsafe { self.all.GetDefaultAudioEndpoint(eRender, eMultimedia) }.and_then(|d| volume_of(&d)) else { return };
-        let (tell, start) = (self.tell.clone(), AtomicU64::new(drift_common::now()));
-        self.heard = Heard::new(device, move |percent, muted| {
-            // A device that has just come sets its own volume, and nobody asked for that.
-            if drift_common::now().saturating_sub(start.load(Relaxed)) > 1000 {
-                tell.tell(move |core| {
-                    if core.settings.volume {
-                        core.news(News::Volume(percent, muted));
-                    }
-                });
-            }
-        })
-        .ok();
+        Ok(Devices { all, call })
     }
 }
 
-impl Drop for Volume {
+impl Drop for Devices {
     fn drop(&mut self) {
         let _ = unsafe { self.all.UnregisterEndpointNotificationCallback(&self.call) };
     }
@@ -363,9 +337,14 @@ fn tidy_in(mics: &dyn Mics) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// A microphone that is not real, turned off by us.
+    pub fn invented_off(tell: &Tell) -> Microphone {
+        Microphone::mute_in(Fake::new(&["a"]), tell).unwrap()
+    }
 
     type Say = Arc<dyn Fn(bool) + Send + Sync>;
 

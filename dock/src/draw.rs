@@ -1,5 +1,6 @@
 //! Pictures for Glass, drawn on the processor: 32 bits a pixel, colours already multiplied with their alpha, as Windows wants
 //! them. The colours given to these functions are 0xAARRGGBB and not multiplied yet.
+use crate::look::EDGE_BELOW;
 use drift_common::changes::wide;
 use std::{
     mem::{size_of, zeroed},
@@ -47,7 +48,7 @@ fn lay(under: u32, top: u32) -> u32 {
 }
 
 /// How far a point is outside (above 0) or inside a rounded box of this size.
-fn distance(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+pub fn distance(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
     let (dx, dy) = ((x - w / 2.0).abs() - (w / 2.0 - r), (y - h / 2.0).abs() - (h / 2.0 - r));
     dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
 }
@@ -164,6 +165,26 @@ impl Picture {
             let on = ((y - cy).atan2(x - cx).to_degrees() - from).rem_euclid(360.0) <= to - from;
             let end = || ends.iter().map(|e| (x - e[0]).hypot(y - e[1])).fold(f32::MAX, f32::min);
             0.5 + wide / 2.0 - if on { off } else { end() }
+        });
+    }
+
+    /// A full shape with straight sides through these corners.
+    pub fn shape(&mut self, points: &[[f32; 2]], colour: u32) {
+        let end = |n: usize, start: f32, more: fn(f32, f32) -> f32| points.iter().map(|p| p[n]).fold(start, more);
+        let corners = [end(0, f32::MAX, f32::min) - 1.0, end(1, f32::MAX, f32::min) - 1.0, end(0, 0.0, f32::max) + 1.0, end(1, 0.0, f32::max) + 1.0];
+        self.cover(corners, colour, |x, y| {
+            let (mut inside, mut far, mut a) = (false, f32::MAX, points[points.len() - 1]);
+            for b in points {
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                // A line to the right from here crosses the side an odd number of times when here is inside.
+                if (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) / dy * dx {
+                    inside = !inside;
+                }
+                let t = (((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+                far = far.min((x - a[0] - t * dx).hypot(y - a[1] - t * dy));
+                a = *b;
+            }
+            (0.5 + if inside { far } else { -far }).min(1.0)
         });
     }
 
@@ -350,7 +371,7 @@ pub fn frame(w: i32, h: i32, [x, y, bw, bh]: [i32; 4], round: f32, scale: f32, g
         if outside < 1.0 {
             *c = over(*c, ground(i as i32 % w, i as i32 / w), 1.0 - outside);
         }
-        *c = over(*c, 0xffff_ffff, bright * line(-0.5) * (1.0 - 0.5 * (fy / fh).clamp(0.0, 1.0)));
+        *c = over(*c, 0xffff_ffff, bright * line(-0.5) * (1.0 - (1.0 - EDGE_BELOW) * (fy / fh).clamp(0.0, 1.0)));
     }
     p
 }
@@ -595,7 +616,7 @@ mod tests {
                 if outside < 1.0 {
                     *c = over(*c, ground, 1.0 - outside);
                 }
-                *c = over(*c, 0xffff_ffff, bright * line(-0.5) * (1.0 - 0.5 * (fy / bh as f32).clamp(0.0, 1.0)));
+                *c = over(*c, 0xffff_ffff, bright * line(-0.5) * (1.0 - (1.0 - EDGE_BELOW) * (fy / bh as f32).clamp(0.0, 1.0)));
             }
             assert!(new.px == old.px, "{ground:x} at {scale}");
         }

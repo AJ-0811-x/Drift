@@ -51,7 +51,7 @@ pub fn link(text: &str) -> Option<String> {
 }
 
 /// Days since 1970 of a date. The month may be above 12, that is one of the next years.
-fn day_of(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn day_of(year: i64, month: i64, day: i64) -> i64 {
     // Counted from March on, so that the day of a leap year is the last one.
     let (y, m) = (year + (month - 3).div_euclid(12), (month - 3).rem_euclid(12));
     y * 365 + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + day - 719_469

@@ -1,5 +1,9 @@
 //! Where the free widgets may lie on a screen: in its free part, one gap from each other, never over each other. All in pixels: left, top, width, height.
-use super::{area, Home};
+use super::{
+    area,
+    size::{Size, LEAST, MOST, SIZES},
+    Home,
+};
 use crate::glass::Screen;
 
 pub type Rect = [i32; 4];
@@ -8,7 +12,9 @@ pub type Rect = [i32; 4];
 const GAP: f32 = 16.0;
 /// From how far an edge pulls a widget to itself, and the steps where no edge is near.
 const PULL: f32 = 36.0;
-const STEP: f32 = 46.0;
+const STEP: f32 = 43.0;
+/// From how far a pulled edge catches a ready size or the line of another widget.
+const CATCH: u16 = 10;
 /// What it costs to move one, in points of way: rather one far than two near.
 const MOVE: f32 = 40.0;
 
@@ -16,6 +22,7 @@ const MOVE: f32 = 40.0;
 pub struct Ground {
     /// Left, top, right, bottom.
     area: [i32; 4],
+    scale: f32,
     gap: i32,
     pull: i32,
     step: f32,
@@ -28,7 +35,7 @@ fn far(a: Rect, b: Rect) -> f32 {
 
 impl Ground {
     pub fn of(s: &Screen) -> Ground {
-        Ground { area: area(s), gap: s.px(GAP), pull: s.px(PULL), step: STEP * s.scale, cost: MOVE * s.scale }
+        Ground { area: area(s), scale: s.scale, gap: s.px(GAP), pull: s.px(PULL), step: STEP * s.scale, cost: MOVE * s.scale }
     }
 
     fn holds(&self, [x, y, w, h]: Rect) -> bool {
@@ -119,6 +126,38 @@ impl Ground {
         [side(0), side(1), r[2], r[3]]
     }
 
+    /// The most whole points that fit into these pixels.
+    fn points(&self, v: i32) -> u16 {
+        let p = (v as f32 / self.scale).round().clamp(0.0, 9999.0);
+        (if self.px(p as u16) > v { p - 1.0 } else { p }).max(0.0) as u16
+    }
+
+    fn px(&self, p: u16) -> i32 {
+        (p as f32 * self.scale).round() as i32
+    }
+
+    /// Pulled larger or smaller. `edges` go with the mouse, which went `by`: -1 is the left or the upper one, 1 the right or the lower one. The edges opposite
+    /// stay. It ends one gap before another widget and before the edge of the screen, and it catches ready sizes and the lines of others, unless it is `free`.
+    /// It never gets larger than `largest`.
+    pub fn pull(&self, mut r: Rect, size: Size, edges: [i32; 2], by: [i32; 2], largest: Size, others: &[Rect], free: bool) -> (Rect, Size) {
+        let mut size = [size.0, size.1];
+        for (n, way) in edges.into_iter().enumerate().filter(|e| e.1 != 0) {
+            let (across, stays) = (1 - n, if way > 0 { r[n] } else { r[n] + r[n + 2] });
+            let long = |edge: i32| (edge - stays) * way;
+            let sides = |o: &Rect| if way > 0 { [o[n], o[n] + o[n + 2]] } else { [o[n] + o[n + 2], o[n]] };
+            let ahead = |o: &&Rect| r[across] < o[across] + o[across + 2] + self.gap && o[across] < r[across] + r[across + 2] + self.gap;
+            let stops = others.iter().filter(ahead).map(|o| long(sides(o)[0]) - self.gap).filter(|v| *v >= r[n + 2]);
+            let most = stops.chain([long(self.area[if way > 0 { n + 2 } else { n }])]).min().map_or(MOST, |v| self.points(v)).clamp(LEAST, [largest.0, largest.1][n]);
+            let at = self.points(r[n + 2] + by[n] * way).clamp(LEAST, most);
+            let lines = others.iter().flat_map(|o| sides(o).map(|v| self.points(long(v))));
+            let ready = SIZES.iter().map(|(s, ..)| [s.0, s.1][n]).chain([most]).chain(lines).filter(|v| (LEAST..=most).contains(v));
+            size[n] = ready.filter(|v| !free && v.abs_diff(at) <= CATCH).min_by_key(|v| v.abs_diff(at)).unwrap_or(at);
+            r[n + 2] = self.px(size[n]);
+            r[n] = if way > 0 { stays } else { stays - r[n + 2] };
+        }
+        (r, Size(size[0], size[1]))
+    }
+
     /// Put down here: where it goes, and which others step aside. Without that it takes the nearest free place. None when there is no room at all.
     pub fn put(&self, r: Rect, others: &[Rect]) -> Option<(Rect, Vec<(usize, Rect)>)> {
         let moved = self.make_room(r, others);
@@ -198,7 +237,7 @@ mod tests {
                 if all.len() > 7 || (!all.is_empty() && next(3) > 0) {
                     all.remove(next(all.len() as i32) as usize); // taken up, and put down again
                 }
-                let size = [Size::Small, Size::Medium, Size::Large][next(3) as usize];
+                let size = [Size::SMALL, Size::MEDIUM, Size::LARGE][next(3) as usize];
                 let at = [area[0] - 200 + next(area[2] - area[0] + 400), area[1] - 200 + next(area[3] - area[1] + 400)];
                 let r = ground.snap(sized(&s, size, at), &all);
                 assert!(ground.holds(r), "the edge of the screen holds it");
@@ -217,16 +256,62 @@ mod tests {
     }
 
     #[test]
+    fn pulled_it_catches_ready_sizes_and_stops_before_others() {
+        let s = screen([0, 0, 1920, 1080], 1.0);
+        let (ground, small) = (Ground::of(&s), [188, 200, 156, 156]);
+        let pull = |edges, by, others: &[Rect], free| ground.pull(small, Size::SMALL, edges, by, Size(MOST, MOST), others, free);
+        assert_eq!(pull([1, 0], [168, 50], &[], false), ([188, 200, 328, 156], Size::MEDIUM), "the height stays, the width catches");
+        assert_eq!(pull([1, 0], [168, 50], &[], true), ([188, 200, 324, 156], Size(324, 156)), "with Alt it is exact");
+        assert_eq!(pull([-1, -1], [-40, -60], &[], false), ([148, 140, 196, 216], Size(196, 216)), "the lower right corner stays");
+        assert_eq!(pull([-1, 1], [400, -400], &[], true), ([280, 200, 64, 64], Size(64, 64)), "never smaller than that");
+        assert_eq!(pull([-1, 0], [-900, 0], &[], false).0, [16, 200, 328, 156], "the edge of the screen");
+        let other = [500, 300, 168, 168];
+        assert_eq!(pull([1, 0], [900, 0], &[other], false).0, [188, 200, 296, 156], "one gap before the other one");
+        assert_eq!(pull([0, 1], [0, 107], &[other], false).0, [188, 200, 156, 268], "the same lower edge as the other one");
+        let (low, by) = (Size(MOST, Size::MEDIUM.1), [300, 300]);
+        assert_eq!(ground.pull(small, Size::SMALL, [1, 1], by, low, &[], true), ([188, 200, 456, 156], Size(456, 156)), "one that says little gets only wider");
+        assert_eq!(ground.pull(small, Size::SMALL, [0, -1], [0, -90], low, &[], false).0, small, "and its lower edge stays");
+    }
+
+    #[test]
+    fn a_pulled_one_never_lies_over_another_at_any_scale() {
+        let mut seed = 11u32;
+        let mut next = |most: i32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as i32 % most
+        };
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            let s = screen([-300, 100, 2900, 2100], scale);
+            let ground = Ground::of(&s);
+            let mut all: Vec<(Rect, Size)> = vec![];
+            for _ in 0..5 {
+                let taken: Vec<_> = all.iter().map(|w| w.0).collect();
+                let at = sized(&s, Size::MINI, [next(3000), next(2000)]);
+                all.extend(ground.free_spot(at, &taken).map(|r| (r, Size::MINI)));
+            }
+            for n in 0..400 {
+                let i = next(all.len() as i32) as usize;
+                let others: Vec<_> = all.iter().enumerate().filter(|o| o.0 != i).map(|o| o.1 .0).collect();
+                let edges = [next(3) - 1, next(3) - 1];
+                let (r, size) = ground.pull(all[i].0, all[i].1, edges, [next(1200) - 600, next(1200) - 600], Size(MOST, MOST), &others, n % 3 == 0);
+                assert_eq!([r[2], r[3]], size.points().map(|v| s.px(v)), "the file says the same as the screen");
+                all[i] = (r, size);
+                sound(&s, &all.iter().map(|w| w.0).collect::<Vec<_>>(), &format!("pull {n} at {scale}"));
+            }
+        }
+    }
+
+    #[test]
     fn near_an_edge_it_goes_there_and_gaps_are_equal() {
         let s = screen([0, 0, 1920, 1080], 1.0);
         let ground = Ground::of(&s);
-        let first = ground.snap(sized(&s, Size::Medium, [30, 3]), &[]);
-        assert_eq!(first, [16, 16, 352, 168], "the corner");
-        assert_eq!(ground.snap(sized(&s, Size::Small, [400, 30]), &[first]), [384, 16, 168, 168], "beside it");
-        assert_eq!(ground.snap(sized(&s, Size::Small, [190, 210]), &[first]), [200, 200, 168, 168], "below it, with the same right edge");
-        assert_eq!(ground.snap(sized(&s, Size::Medium, [1800, 1000]), &[first]), [1552, 824, 352, 168], "above the dock");
-        let free = ground.snap(sized(&s, Size::Small, [900, 500]), &[first]);
-        assert!((free[0] - 16) % 46 == 0 && (free[1] - 16) % 46 == 0, "on the grid: {free:?}");
+        let first = ground.snap(sized(&s, Size::MEDIUM, [30, 3]), &[]);
+        assert_eq!(first, [16, 16, 328, 156], "the corner");
+        assert_eq!(ground.snap(sized(&s, Size::SMALL, [376, 30]), &[first]), [360, 16, 156, 156], "beside it");
+        assert_eq!(ground.snap(sized(&s, Size::SMALL, [178, 198]), &[first]), [188, 188, 156, 156], "below it, with the same right edge");
+        assert_eq!(ground.snap(sized(&s, Size::MEDIUM, [1800, 1000]), &[first]), [1576, 836, 328, 156], "above the dock");
+        let free = ground.snap(sized(&s, Size::SMALL, [900, 500]), &[first]);
+        assert!((free[0] - 16) % 43 == 0 && (free[1] - 16) % 43 == 0, "on the grid: {free:?}");
         assert_eq!(ground.snap(free, &[first]), free, "and there it stays");
     }
 
@@ -234,17 +319,17 @@ mod tests {
     fn a_small_one_does_not_push_a_bigger_one_away() {
         let s = screen([0, 0, 1920, 1080], 1.0);
         let ground = Ground::of(&s);
-        let big = sized(&s, Size::Large, [16, 16]);
-        let (at, moved) = ground.put(sized(&s, Size::Small, [100, 100]), &[big]).unwrap();
+        let big = sized(&s, Size::LARGE, [16, 16]);
+        let (at, moved) = ground.put(sized(&s, Size::SMALL, [100, 100]), &[big]).unwrap();
         assert!(moved.is_empty() && !ground.hit(at, big));
-        let (at, moved) = ground.put(big, &[sized(&s, Size::Small, [16, 16]), sized(&s, Size::Small, [200, 16])]).unwrap();
+        let (at, moved) = ground.put(big, &[sized(&s, Size::SMALL, [16, 16]), sized(&s, Size::SMALL, [200, 16])]).unwrap();
         assert_eq!((at, moved.len()), (big, 2), "both small ones go");
     }
 
     #[test]
     fn a_full_screen_has_no_room_and_says_so() {
         let s = screen([0, 0, 400, 480], 1.0);
-        let big = sized(&s, Size::Large, [16, 16]);
+        let big = sized(&s, Size::LARGE, [16, 16]);
         assert_eq!(Ground::of(&s).put(big, &[big]), None);
         assert_eq!(Ground::of(&screen([0, 0, 300, 200], 1.0)).put(big, &[]), None, "too small for any");
         let here = Ground::of(&screen([0, 0, 300, 200], 1.0)).snap(big, &[]);
@@ -259,9 +344,9 @@ mod tests {
     fn a_screen_taken_away_and_back_changes_nothing() {
         let (one, two) = (("one".to_string(), screen([0, 0, 1920, 1080], 1.0)), ("two".to_string(), screen([1920, 0, 4480, 1440], 1.5)));
         let all = [
-            (home("one", [false, false], [16.0, 16.0]), Size::Medium.points()),
-            (home("two", [true, true], [16.0, 88.0]), Size::Large.points()),
-            (home("two", [true, false], [16.0, 16.0]), Size::Small.points()),
+            (home("one", [false, false], [16.0, 16.0]), Size::MEDIUM.points()),
+            (home("two", [true, true], [16.0, 88.0]), Size::LARGE.points()),
+            (home("two", [true, false], [16.0, 16.0]), Size::SMALL.points()),
         ];
         let both = [one.clone(), two.clone()];
         let before = layout(&all, &both);
@@ -277,13 +362,13 @@ mod tests {
 
     #[test]
     fn on_a_smaller_screen_what_fits_stays_and_the_rest_looks_for_a_place() {
-        let all: Vec<(Home, [f32; 2])> = (0..8).map(|n| (home("one", [false, false], [16.0 + 184.0 * n as f32, 16.0]), Size::Small.points())).collect();
+        let all: Vec<(Home, [f32; 2])> = (0..8).map(|n| (home("one", [false, false], [16.0 + 184.0 * n as f32, 16.0]), Size::SMALL.points())).collect();
         let s = screen([0, 0, 1000, 700], 1.0);
         let at = layout(&all, &[("one".to_string(), s)]);
         let there: Vec<Rect> = at.iter().filter_map(|a| if let At::On(0, r) = a { Some(*r) } else { None }).collect();
         assert_eq!(there.len(), 8, "{at:?}");
         sound(&s, &there, "small screen");
-        assert_eq!((there[0], there[4]), ([16, 16, 168, 168], [752, 16, 168, 168]), "the first five are where they were");
+        assert_eq!((there[0], there[4]), ([16, 16, 156, 156], [752, 16, 156, 156]), "the first five are where they were");
         let tiny = layout(&all, &[("one".to_string(), screen([0, 0, 420, 300], 1.0))]);
         assert_eq!(tiny.iter().filter(|a| **a == At::Full).count(), 6, "two have room, the others wait: {tiny:?}");
     }

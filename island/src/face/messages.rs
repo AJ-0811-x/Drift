@@ -29,9 +29,8 @@ impl Artist {
     pub(super) fn waiting_badge(&self, now: &Now, size: f32) -> Picture {
         let s = self.px(size);
         let mut p = Picture::new(s, s);
-        p.round_box([0.0, 0.0, s as f32, s as f32], s as f32 / 2.0, WHITE);
-        let text = self.words(&number(all(now)), size * if all(now) > 99 { 0.4 } else { 0.52 }, 600, size * 2.0);
-        text.draw(&mut p, (s - text.w) / 2, s / 2, BLACK);
+        let text = self.words(&number(all(now)), look::TEXT[0], look::STRONG, size * 2.0);
+        text.draw(&mut p, (s - text.w) / 2, s / 2, WHITE);
         p
     }
 
@@ -45,7 +44,7 @@ impl Artist {
         let mut f = self.line(None, &[(&time_of_day(now.time), WHITE, 90.0)]);
         let mut x = f.picture.w + self.px(2.0);
         for from in now.messages.iter().take(ROOM) {
-            let (icon, n) = (self.program(Some(from), 20.0), self.words(&number(from.number), 13.0, 600, 60.0));
+            let (icon, n) = (self.program(Some(from), 20.0), self.words(&number(from.number), look::TEXT[0], look::STRONG, 60.0));
             f.picture = f.picture.wider(x + icon.w + self.px(6.0) + n.w + self.px(14.0));
             f.picture.lay(&icon, x, (f.picture.h - icon.h) / 2, 1.0);
             x += icon.w + self.px(6.0);
@@ -86,18 +85,19 @@ impl Artist {
     /// One row: a button for each program, and one that clears the numbers. Alone a program has room for its name.
     pub(super) fn waiting_large(&self, now: &Now, press: Press) -> Option<Face> {
         now.messages.first()?;
-        let many = now.messages.len();
-        let shown = if many > ROOM { ROOM - 1 } else { many };
+        // The sign of a muted microphone needs the place of one.
+        let (many, room) = (now.messages.len(), ROOM - usize::from(now.muted));
+        let shown = if many > room { room - 1 } else { many };
         let (mut x, mut cells) = (6.0, vec![]);
         for from in &now.messages[..shown] {
-            let name = (many == 1).then(|| self.cell(&from.name, "", 13.0, 120.0));
-            let (n, wide) = self.cell(&number(from.number), "", 13.0, 60.0);
+            let name = (many == 1).then(|| self.cell(&from.name, "", look::STRONG, 120.0));
+            let (n, wide) = self.cell(&number(from.number), "", look::STRONG, 60.0);
             let at = x + 34.0 + name.as_ref().map_or(0.0, |(_, w)| w + 8.0);
             cells.push((x, name, at, n));
             x = at + wide + 10.0;
         }
         // shortcut: a program behind "+3" cannot be opened from here; a list when somebody has that many
-        let more = (many > shown).then(|| self.cell(&format!("+{}", many - shown), "", 13.0, 60.0));
+        let more = (many > shown).then(|| self.cell(&format!("+{}", many - shown), "", look::STRONG, 60.0));
         let at = x + 4.0;
         x = more.as_ref().map_or(x, |(_, wide)| at + wide + 8.0) + 4.0;
         let (mut f, middle) = (self.blank(x + KEY + 6.0, ROW), self.px(ROW / 2.0));
@@ -114,8 +114,13 @@ impl Artist {
         if let Some((more, _)) = more {
             more.draw(&mut f.picture, self.px(at), middle, GREY);
         }
-        self.button(&mut f, [x, 6.0, KEY, KEY], Some(("\u{e711}", 11.0)), "", [PLATE, WHITE], Act::Clear, "Clear the numbers", press);
+        self.cross_at(&mut f, [x, 6.0], look::CROSS_PLATE, Act::Clear, "Clear the numbers", press);
         f.says = self.waiting_says(now);
+        if now.muted {
+            let sign = f.picture.w - self.px(6.0);
+            self.mic_off(&mut f, now);
+            self.give_back(&mut f, sign, now);
+        }
         Some(f)
     }
 }
@@ -148,7 +153,19 @@ mod tests {
             assert_eq!((f.buttons[0].act, f.buttons[acts - 1].act), (Act::Open(0), Act::Clear));
             let apart = |a: [i32; 4], b: [i32; 4]| a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0];
             assert!(f.buttons.iter().enumerate().all(|(i, a)| f.buttons[i + 1..].iter().all(|b| apart(a.area, b.area))));
-            assert!(f.picture.w <= WIDE as i32 && f.picture.h == ROW as i32, "as small as the other cards");
+            assert!(f.picture.w <= WIDE as i32 + 35 && f.picture.h == ROW as i32, "as small as the other cards");
+        }
+    }
+
+    #[test]
+    fn a_muted_microphone_has_its_way_back_beside_the_messages() {
+        let artist = Artist::new(1.0).unwrap();
+        for many in [1, 2, 3, 9] {
+            let f = artist.main(Form::Large(Thing::Messages), &Now { muted: true, ..waits(&vec![500; many]) }, None).unwrap();
+            let [.., clear, tools] = &f.buttons[..] else { panic!("no buttons") };
+            assert_eq!((clear.act, tools.act), (Act::Clear, Act::Sign));
+            assert!(clear.area[0] + clear.area[2] <= tools.area[0] && tools.area[0] + tools.area[2] == f.picture.w);
+            assert!(f.picture.w <= WIDE as i32, "{}", f.picture.w);
         }
     }
 
@@ -157,7 +174,7 @@ mod tests {
         let artist = Artist::new(1.0).unwrap();
         let brief = |place: &str| {
             let now = Now { news: Some(crate::now::News::Message(Arrived { id: "0".into(), place: place.into(), from: "Mina".into() })), ..waits(&[3]) };
-            (artist.waiting_brief(&now).1.is_some(), artist.main(Form::Brief(Bit::Runs(Thing::Messages), None), &now, None).unwrap())
+            (artist.waiting_brief(&now).1.is_some(), artist.main(Form::Brief(Thing::Messages, None), &now, None).unwrap())
         };
         let ((short, f), (long, wide)) = (brief("#harbour"), brief("Quarterly planning with the whole Lisbon team"));
         assert!(short && !long && wide.picture.w <= 170, "{}", wide.picture.w);

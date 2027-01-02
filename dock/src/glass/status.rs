@@ -3,21 +3,22 @@
 use super::{colours, label, label_from, still::Behind, window, Colours, Layer, Screen, LIFT};
 use crate::{
     draw::{frame, Picture, Words},
-    signs::Signs,
+    desk::sign::Sign,
+    signs::{Pin, Signs},
 };
 use drift_common::Parts;
-use std::{cell::Cell, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
 
 // All sizes for a screen at 100 %.
 const HIGH: f32 = 44.0;
-pub const OVER: f32 = 92.0; // room above it in the picture, for the name of a part, also when that comes above a dock with the largest icons
+pub const OVER: f32 = 96.0; // room above it in the picture, for the name of a part, also when that comes above a dock with the largest icons
 const ROUND: f32 = 16.0;
 pub const AWAY: f32 = 12.0; // from the right edge of the screen, and from the dock
 const NAMES: f32 = 42.0; // more room above a dock that has the piece above it: there come the names of its icons
 const GAP: f32 = 14.0; // at both ends, and between two parts
 const BETWEEN: f32 = 10.0; // between two signs
-const WIDEST: f32 = 484.0; // the glass window, with room for the shadow at the left
+const WIDEST: f32 = 880.0; // the glass window, with room for the shadow at the left
 const SHADOW: f32 = 30.0; // how far it can be seen
 const LABEL: f32 = 400.0; // enough for the longest words of the signs, and with its ends it just fits into the picture
 const RING: f32 = 18.0; // the small ring of the chip
@@ -29,6 +30,8 @@ const HOT: [u32; 2] = [0xfff0_795a, 0xff1c_1c1e];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Part {
     Heat,
+    /// Another number that the person put into the bar.
+    Pin(Sign),
     Arrow,
     Signs,
     Clock,
@@ -86,8 +89,12 @@ pub(super) fn from(s: &Screen) -> i32 {
 fn words(s: &Screen, on: Parts, signs: &Signs) -> Vec<(Part, Vec<Words>)> {
     let sign = |glyph: &str| Words::sign(glyph, 16.0 * s.scale, s.px(32.0));
     let mut all = vec![];
-    if let (true, Some((number, sign, _))) = (on.heat, signs.heat.as_ref().and_then(|h| h.chip())) {
-        all.push((Part::Heat, vec![Words::new(&format!("{number}{sign}"), 13.0 * s.scale, s.px(60.0))]));
+    if let (true, Some((text, ..))) = (on.heat, signs.chip()) {
+        all.push((Part::Heat, vec![Words::new(&text, 13.0 * s.scale, s.px(60.0))]));
+    }
+    for pin in signs.others() {
+        let text = (!pin.text.is_empty()).then(|| Words::new(&pin.text, 13.0 * s.scale, text_wide(s, widest(pin.sign))));
+        all.push((Part::Pin(pin.sign), text.into_iter().collect()));
     }
     if on.arrow {
         all.push((Part::Arrow, vec![sign("\u{e70e}")]));
@@ -103,23 +110,42 @@ fn words(s: &Screen, on: Parts, signs: &Signs) -> Vec<(Part, Vec<Words>)> {
     all
 }
 
-/// How wide the chip is. It always has room for "100%", so nothing moves when its number gets longer or the degrees become a percent. Measured once for
-/// each scale, because the dock asks for it again and again.
-fn chip_wide(s: &Screen) -> i32 {
-    thread_local!(static KNOWN: Cell<(f32, i32)> = const { Cell::new((0.0, 0)) });
-    let mut known = KNOWN.get();
-    if known.0 != s.scale {
-        known = (s.scale, s.px(RING) + s.px(NEXT) + Words::new("100%", 13.0 * s.scale, s.px(60.0)).w);
-        KNOWN.set(known);
+/// The longest text that a number in the bar can have. It always has room for it, so nothing moves when it gets longer.
+fn widest(sign: Sign) -> &'static str {
+    match sign {
+        Sign::Today => "in 59 min",
+        Sign::Timer => "100 min",
+        Sign::Agents => "99",
+        Sign::Limit => "100% left",
+        _ => "100%",
     }
-    known.1
+}
+
+/// How wide such a text is. Measured once for each scale, because the dock asks for it again and again.
+fn text_wide(s: &Screen, text: &'static str) -> i32 {
+    thread_local!(static KNOWN: RefCell<Vec<(f32, &'static str, i32)>> = const { RefCell::new(vec![]) });
+    KNOWN.with_borrow_mut(|known| {
+        if let Some((.., w)) = known.iter().find(|k| (k.0, k.1) == (s.scale, text)) {
+            return *w;
+        }
+        let w = Words::new(text, 13.0 * s.scale, s.px(200.0)).w;
+        known.push((s.scale, text, w));
+        w
+    })
+}
+
+/// How wide a number in the bar is with its sign.
+fn pin_wide(s: &Screen, sign: Sign) -> i32 {
+    s.px(RING) + s.px(NEXT) + text_wide(s, widest(sign))
 }
 
 /// How wide each part is.
 fn widths(s: &Screen, words: &[(Part, Vec<Words>)]) -> Vec<(Part, i32)> {
     let between = s.px(BETWEEN);
     let wide = |part: Part, all: &[Words]| match part {
-        Part::Heat => chip_wide(s),
+        Part::Pin(_) if all.is_empty() => s.px(RING),
+        Part::Heat => pin_wide(s, Sign::Temperatures),
+        Part::Pin(sign) => pin_wide(s, sign),
         _ => all.iter().map(|w| w.w + between).sum::<i32>() - between,
     };
     words.iter().map(|(part, all)| (*part, wide(*part, all))).collect()
@@ -176,17 +202,32 @@ pub struct Status {
     placed: Option<[i32; 2]>,
 }
 
-/// The left side of the piece without the chip, before there is one. None when no part is on.
+/// The left side of the piece without the chip and the other numbers, before there is one. None when no part is on.
 pub fn left(screen: &Screen, parts: Parts, signs: &Signs) -> Option<i32> {
-    let words = words(screen, Parts { heat: false, ..parts }, signs);
+    let words = words(screen, Parts { heat: false, ..parts }, &Signs { pins: vec![], ..signs.clone() });
     let left = Spots::new(screen, &widths(screen, &words), screen.area[..3].try_into().unwrap()).left;
-    (!words.is_empty() || chip(screen, parts, signs) > 0).then_some(left)
+    (!words.is_empty() || !rooms(screen, parts, signs).is_empty()).then_some(left)
 }
 
-/// The room that the chip takes. 0 when it is off, or when there is no number for it.
-pub fn chip(screen: &Screen, parts: Parts, signs: &Signs) -> i32 {
-    let there = parts.heat && signs.heat.as_ref().is_some_and(|h| h.chip().is_some());
-    if there { chip_wide(screen) + screen.px(GAP) } else { 0 }
+/// The room that the first number takes, the first two together, and so on. Empty when there is none.
+pub fn rooms(screen: &Screen, parts: Parts, signs: &Signs) -> Vec<i32> {
+    let chip = (parts.heat && signs.chip().is_some()).then(|| pin_wide(screen, Sign::Temperatures));
+    let others = signs.others().map(|p| if p.text.is_empty() { screen.px(RING) } else { pin_wide(screen, p.sign) });
+    let mut sum = 0;
+    chip.into_iter().chain(others).map(|w| { sum += w + screen.px(GAP); sum }).collect()
+}
+
+/// What of them is shown in this room. The last ones go first.
+pub fn fit<'a>(screen: &Screen, parts: Parts, signs: &'a Signs, room: i32) -> (Parts, Cow<'a, Signs>) {
+    let rooms = rooms(screen, parts, signs);
+    let has = rooms.iter().filter(|r| **r <= room).count();
+    if has == rooms.len() {
+        return (parts, Cow::Borrowed(signs));
+    }
+    let mut signs = signs.clone();
+    let mut left = has - (parts.heat && signs.chip().is_some() && has > 0) as usize;
+    signs.pins.retain(|p| p.sign == Sign::Temperatures || left > 0 && { left -= 1; true });
+    (Parts { heat: parts.heat && has > 0, ..parts }, Cow::Owned(signs))
 }
 
 impl Status {
@@ -206,10 +247,19 @@ impl Status {
         status.paint().then_some(status)
     }
 
+    /// What the person put there.
+    pub(super) fn pin(&self, part: Part) -> Option<&Pin> {
+        match part {
+            Part::Heat => self.signs.warm(),
+            Part::Pin(sign) => self.signs.others().find(|p| p.sign == sign),
+            _ => None,
+        }
+    }
+
     /// The label of a part.
     pub(super) fn says(&self, part: Part) -> String {
         match part {
-            Part::Heat => self.signs.heat.as_ref().and_then(|h| h.part(0)).unwrap_or_default(),
+            Part::Heat | Part::Pin(_) => self.pin(part).map(|p| p.name.clone()).or_else(|| self.signs.heat.as_ref()?.part(0)).unwrap_or_default(),
             Part::Arrow => "Show hidden icons".to_string(),
             Part::Signs => self.signs.words(),
             Part::Clock => self.signs.day.clone(),
@@ -285,9 +335,15 @@ impl Status {
         spots.parts.iter().find(|(p, _)| *p == part).map(|(_, place)| (*place, spots.top))
     }
 
-    /// The room that the chip takes in it now.
+    /// The first part from the left.
+    pub fn first(&self) -> Option<([i32; 2], i32)> {
+        self.seen.spots.parts.first().map(|(_, place)| (*place, self.seen.spots.top))
+    }
+
+    /// The room that the chip and the other numbers take in it now.
     pub fn room(&self) -> i32 {
-        self.spot(Part::Heat).map_or(0, |([_, w], _)| w + self.screen.px(GAP))
+        let numbers = self.seen.spots.parts.iter().filter(|(part, _)| matches!(part, Part::Heat | Part::Pin(_)));
+        numbers.map(|(_, [_, w])| w + self.screen.px(GAP)).sum()
     }
 
     /// The gaps up to the edge of the screen belong to it, and the one to a dock below it.
@@ -316,10 +372,10 @@ impl Status {
                 p.round_box([x - more, top + px(6.0), w + 2 * more, high - 2 * px(6.0)], 9.0 * s.scale, |_| self.colours.plate[seen.pressed as usize]);
                 let name = label(s, &self.says(*part), LABEL, self.colours.label);
                 let (left, up) = clear(s, seen, name.w, from(s) + x + w / 2);
-                p.put(&name, left - from(s), top - px(10.0) - name.h - up);
+                p.put(&name, left - from(s), top - px(crate::look::SPACES[1]) - name.h - up);
             }
-            if *part == Part::Heat {
-                self.chip(&mut p, [x, w], &words[0]);
+            if matches!(part, Part::Heat | Part::Pin(_)) {
+                self.chip(&mut p, *part, [x, w], words.first());
                 continue;
             }
             for word in words {
@@ -330,12 +386,13 @@ impl Status {
         p
     }
 
-    /// A small ring and its number, in the middle of their room. When it is too hot they stand on a plate, so it is not only a ring of another colour.
-    fn chip(&self, p: &mut Picture, [x, w]: [i32; 2], number: &Words) {
-        let Some((value, _, zone)) = self.signs.heat.as_ref().and_then(|h| h.chip()) else { return };
+    /// A small ring or a sign, and its number, in the middle of their room. When it is too hot they stand on a plate, so it is not only a ring of another colour.
+    fn chip(&self, p: &mut Picture, part: Part, [x, w]: [i32; 2], number: Option<&Words>) {
+        let sign = if let Part::Pin(sign) = part { Some(sign) } else { None };
+        let Some((value, zone)) = self.pin(part).map(|p| (p.value, p.zone)).or_else(|| self.signs.chip().map(|c| (c.1, c.2))) else { return };
         let (s, colours) = (&self.screen, self.colours);
         let px = |v: f32| s.px(v);
-        let (top, high, wide) = (px(OVER), px(HIGH), px(RING) + px(NEXT) + number.w);
+        let (top, high, wide) = (px(OVER), px(HIGH), px(RING) + number.map_or(0, |n| px(NEXT) + n.w));
         let x = x + (w - wide) / 2;
         let [ink, ring, track] = if zone == 2 {
             let (more, up) = (px(8.0), px(8.0));
@@ -344,11 +401,22 @@ impl Status {
         } else {
             [colours.ink, colours.chip[zone], colours.track]
         };
+        if let Some(sign) = sign {
+            let colour = if zone == 1 { ring } else { ink };
+            // The sign says what a click does.
+            let sign = match (sign, value) {
+                (Sign::Music, 1) => Sign::Pause,
+                (Sign::Music, 2) => Sign::Play,
+                _ => sign,
+            };
+            sign.draw(p, [x as f32, (top + (high - px(RING)) / 2) as f32], px(RING) as f32, colour);
+            return number.into_iter().for_each(|n| n.draw(p, x + px(RING) + px(NEXT), top + (high - n.h) / 2, ink));
+        }
         let line = 3.0 * s.scale;
         let (middle, radius) = ([(x + px(RING) / 2) as f32, (top + high / 2) as f32 + s.scale], (RING * s.scale - line) / 2.0);
         p.arc(middle, [radius, line], [135.0, 405.0], track);
         p.arc(middle, [radius, line], [135.0, 135.0 + 2.7 * value.clamp(0, 100) as f32], ring);
-        number.draw(p, x + px(RING) + px(NEXT), top + (high - number.h) / 2, ink);
+        number.into_iter().for_each(|n| n.draw(p, x + px(RING) + px(NEXT), top + (high - n.h) / 2, ink));
     }
 
     /// Draws it where both windows are now. Only place() moves them, so that the picture never leaves its glass.
@@ -379,7 +447,7 @@ mod tests {
 
     fn signs() -> Signs {
         let (clock, day) = ("26/12/2026  12:04".to_string(), "Saturday, 26 December 2026".to_string());
-        Signs { net: Net::Wifi(3), sound: Some((40, false)), battery: Some((80, false)), clock, day, heat: None }
+        Signs { net: Net::Wifi(3), sound: Some((40, false)), battery: Some((80, false)), clock, day, heat: None, news: None, pins: vec![] }
     }
 
     #[test]
@@ -419,11 +487,45 @@ mod tests {
         assert!(words(&s, Parts { arrow: false, signs: false, clock: false, ..Parts::default() }, &signs).is_empty());
     }
 
+    /// The numbers that a person put into the bar, with these texts.
+    fn pinned(all: [(Sign, &str); 4]) -> Signs {
+        let pins = all.iter().zip(1..).map(|((sign, text), n)| Pin { n, sign: *sign, text: text.to_string(), value: 0, zone: 0, name: format!("{sign:?} {text}") }).collect();
+        Signs { pins, ..signs() }
+    }
+
+    #[test]
+    fn numbers_in_the_bar_keep_their_room_and_the_last_one_goes_first() {
+        let on = Parts::default();
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let s = Screen { scale, ..screen(2560, 1440) };
+            let short = pinned([(Sign::Temperatures, "7°"), (Sign::Limit, "1% left"), (Sign::Agents, "1"), (Sign::Today, "now")]);
+            let long = pinned([(Sign::Temperatures, "100%"), (Sign::Limit, "100% left"), (Sign::Agents, "99"), (Sign::Today, "in 59 min")]);
+            let all = rooms(&s, on, &short);
+            assert_eq!(all, rooms(&s, on, &long), "nothing moves at {scale}");
+            assert!(all.len() == 4 && all.windows(2).all(|two| two[0] < two[1]));
+            let calm = pinned([(Sign::Temperatures, "62°"), (Sign::Limit, "54% left"), (Sign::Agents, ""), (Sign::Today, "")]);
+            assert!(rooms(&s, on, &calm)[3] < all[3], "only a sign takes less");
+            for (n, room) in all.iter().enumerate() {
+                for (room, has) in [(*room, n + 1), (room - 1, n)] {
+                    let (on, shown) = fit(&s, on, &long, room);
+                    let parts: Vec<Part> = words(&s, on, &shown).into_iter().map(|(part, _)| part).filter(|p| matches!(p, Part::Heat | Part::Pin(_))).collect();
+                    let whole = [Part::Heat, Part::Pin(Sign::Limit), Part::Pin(Sign::Agents), Part::Pin(Sign::Today)];
+                    assert_eq!(parts, whole[..has], "in {room} at {scale}");
+                }
+            }
+            for (part, text) in words(&s, on, &long) {
+                let text = text.iter().map(|w| w.w).max().unwrap_or(0);
+                let room = widths(&s, &words(&s, on, &long)).iter().find(|w| w.0 == part).unwrap().1;
+                assert!(!matches!(part, Part::Heat | Part::Pin(_)) || s.px(RING) + s.px(NEXT) + text <= room, "{part:?} at {scale}");
+            }
+        }
+    }
+
     #[test]
     fn a_long_clock_ends_before_its_glass_does() {
         for scale in [1.0, 1.25, 1.5, 1.75] {
             let s = Screen { scale, ..screen(2560, 1440) };
-            let words = words(&s, Parts::default(), &Signs { clock: "0".repeat(99), ..signs() });
+            let words = words(&s, Parts::default(), &Signs { clock: "0".repeat(200), ..signs() });
             let spots = Spots::new(&s, &widths(&s, &words), WIDE);
             assert_eq!(spots.left, from(&s) + s.px(SHADOW), "at {scale}");
         }
@@ -449,7 +551,7 @@ mod tests {
                 assert!(text.w + s.px(RING) + s.px(NEXT) <= all[0].parts[0].1[1], "at {scale} a number of {} px is too long", text.w);
             }
             let without = spots(&signs());
-            assert_eq!(all[0].left + chip(&s, Parts::default(), &numbers[0]), without.left, "the room that it takes");
+            assert_eq!(all[0].left + rooms(&s, Parts::default(), &numbers[0])[0], without.left, "the room that it takes");
             assert_eq!((all[0].parts[0].0, &all[0].parts[1..]), (Part::Heat, &without.parts[..]), "it stands in front, and the others stay where they are");
         }
     }
@@ -479,7 +581,7 @@ mod tests {
                         let name: Vec<[i32; 2]> = new.into_iter().filter(|[_, y]| *y < high).collect();
                         let ends = |n: usize| (name.iter().map(|at| at[n]).min().expect("a name"), name.iter().map(|at| at[n]).max().expect("a name") + 1);
                         let ((left, right), (first, last)) = (ends(0), ends(1));
-                        assert!(left > from(&s) && right < s.area[2] && first >= up && last - first == s.px(26.0) + 2 * s.px(1.0), "{what}: it is cut, {left}..{right}, {first}..{last}");
+                        assert!(left > from(&s) && right < s.area[2] && first >= up && last - first == s.px(crate::look::ROW), "{what}: it is cut, {left}..{right}, {first}..{last}");
                         assert_eq!(right - left, label(&s, &status.says(part), LABEL, status.colours.label).w, "{what}: it is cut");
                         if high > dock[1] && label_from(&s, right - left, x + w / 2, [from(&s), s.area[2]]) < dock[2] {
                             *(if last <= dock[1] { &mut above_it } else { &mut right_of_it }) += 1; // it would have been behind the dock
@@ -496,7 +598,7 @@ mod tests {
         let (s, off) = (screen(2560, 1440), Parts { heat: false, ..Parts::default() });
         let first = |on: Parts, signs: &Signs| words(&s, on, signs).first().map(|w| w.0);
         assert_eq!((first(Parts::default(), &warm(Some(62), 14)), first(off, &warm(Some(62), 14))), (Some(Part::Heat), Some(Part::Arrow)));
-        assert_eq!((first(Parts::default(), &signs()), chip(&s, Parts::default(), &signs())), (Some(Part::Arrow), 0), "nobody read a number yet");
+        assert_eq!((first(Parts::default(), &signs()), rooms(&s, Parts::default(), &signs())), (Some(Part::Arrow), vec![]), "nobody read a number yet");
         let alone = Parts { arrow: false, signs: false, clock: false, ..Parts::default() };
         assert!(left(&s, alone, &warm(Some(62), 14)).is_some() && left(&s, alone, &signs()).is_none());
         assert!(Status::new(s, alone, &warm(Some(62), 14), WIDE, None).is_some_and(|status| status.spot(Part::Heat).is_some()));

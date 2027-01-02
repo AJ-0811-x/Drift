@@ -24,6 +24,8 @@ pub enum Event {
     Press(u32),
     /// Left button up: on this area, or beside all of them.
     Release(Option<u32>),
+    /// The wheel over the widget: 120 for a notch, above zero is up.
+    Wheel(i32),
 }
 
 #[derive(Debug, PartialEq)]
@@ -50,6 +52,10 @@ pub trait Widget {
     /// Still moving: the host asks for the next screen picture.
     fn moving(&self) -> bool {
         false
+    }
+    /// The corner of its glass, in points.
+    fn round(&self) -> f32 {
+        crate::look::BIG
     }
     fn size(&self, s: &Screen) -> Result<[i32; 2], String>;
     /// The size at rest; the host places by it.
@@ -127,6 +133,11 @@ impl Instance {
         Instance { widget: Box::new(widget), hover: None, pressed: false }
     }
 
+    #[cfg(test)]
+    pub fn areas(&self, s: &Screen) -> Vec<Area> {
+        self.widget.areas(s)
+    }
+
     pub fn update(&mut self, signs: &Signs, now: Instant) -> Result<Want, String> {
         self.widget.update(signs, now)
     }
@@ -159,6 +170,10 @@ impl Instance {
         Some(self.widget.event(Event::Hover(hover), now))
     }
 
+    pub fn wheel(&mut self, by: i32, now: Instant) -> Result<Want, String> {
+        self.widget.event(Event::Wheel(by), now)
+    }
+
     pub fn button(&mut self, s: &Screen, down: bool, at: Option<[i32; 2]>, now: Instant) -> Result<Want, String> {
         let area = self.hit(s, at);
         let event = match (down, area) {
@@ -172,6 +187,10 @@ impl Instance {
 
     pub fn moving(&self) -> bool {
         self.widget.moving()
+    }
+
+    pub fn round(&self) -> f32 {
+        self.widget.round()
     }
 
     #[allow(dead_code)] // only tests ask so far

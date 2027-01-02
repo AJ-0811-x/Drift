@@ -18,16 +18,17 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE};
 
-/// What can be on the dock: its name, a line about it, and its switch.
-pub const PARTS: [(&str, &str, fn(&mut Parts) -> &mut bool); 7] = [
-    ("Same apps on every screen", "", |p| &mut p.everywhere),
+/// What can be on the dock: its name, a line about it, and its switch. The settings show the first one only with two screens or more.
+pub const PARTS: [(&str, &str, fn(&mut Parts) -> &mut bool); 6] = [
+    (EVERYWHERE, "", |p| &mut p.everywhere),
     ("Start", "", |p| &mut p.start),
     ("Recycle Bin", "", |p| &mut p.bin),
-    ("Temperature of the processor", "Needs the program HWiNFO with Shared Memory Support on. Without it you see how busy the processor is", |p| &mut p.heat),
     ("Arrow for hidden icons", "", |p| &mut p.arrow),
     ("Wi-Fi, sound and battery", "", |p| &mut p.signs),
     ("Date and time", "", |p| &mut p.clock),
 ];
+
+pub const EVERYWHERE: &str = "Same apps on every screen";
 
 /// A wish, and where the answer goes: the problem, if there is one.
 pub type Ask = (Wish, Sender<Option<String>>);
@@ -64,7 +65,9 @@ impl Settings {
     /// Reads what was chosen last. A trial never outlives the program, so the file is written again without it. The other thing is for the engine.
     pub fn open(dir: PathBuf, changes: Changes, changed: fn()) -> (Settings, Receiver<Ask>) {
         drift_common::wait_for(&dir.join("taskbar.json"));
-        let wish = saved_wish(&dir);
+        let mut wish = saved_wish(&dir);
+        // It only says that the temperatures were in the bar before there were widgets. A new computer never had them there.
+        wish.parts.heat &= dir.join("taskbar.json").exists();
         let _ = save_wish(&dir, &wish, None, None);
         if changes.startup_on() {
             let _ = changes.set_startup(true); // the entry can still open an older program, for example the one that came with Drift
@@ -222,7 +225,7 @@ pub fn save_shows(dir: &Path, shows: &Shows) -> Res<()> {
 fn request(text: &[u8], now: &Wish) -> Option<Request> {
     let mut v: Value = serde_json::from_slice(text).ok()?;
     let own = json!(now);
-    for part in ["motion", "parts"] {
+    for part in ["small", "motion", "parts"] {
         v.as_object_mut()?.entry(part).or_insert_with(|| own[part].clone());
     }
     serde_json::from_value(v).ok()
@@ -281,7 +284,7 @@ mod tests {
             let left = PARTS.iter().filter(|(.., switch)| *switch(&mut parts)).count();
             assert_eq!(left, PARTS.len() - 1 - n);
         }
-        assert_eq!(parts, Parts { start: false, bin: false, heat: false, arrow: false, signs: false, clock: false, everywhere: false, icon: 52 });
+        assert_eq!(parts, Parts { start: false, bin: false, heat: true, arrow: false, signs: false, clock: false, everywhere: false, icon: 52 });
     }
 
     #[test]

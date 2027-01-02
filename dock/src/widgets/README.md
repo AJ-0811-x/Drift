@@ -121,9 +121,7 @@ let _ = all.add(stopwatch::ENTRY);
 `make` gets JSON. `fields(config, &["open", "pinned"])` gives the object, takes Null as empty and refuses unknown keys; check the type of each value yourself.
 `list::all().make("temperatures", &json!({"open": true}))`.
 
-Registering puts the widget into the menu of the status piece (a right click there, `Dock::widget_rows`), under its `Entry.name`. The menu makes it with
-`{"pinned": true}`, so take that key and start pinned; without it the check mark in the menu never shows and the menu cannot close it. The menu leaves a widget out while
-`make` without a configuration, `update` and `tick` end in `Want::Close` or an error: that is how a widget says that it has nothing to show.
+`update` and `tick` that end in `Want::Close` or an error say that there is nothing to show: the panel then does not open.
 
 There is one panel at a time: opening one takes the other away. A chip of its own needs code in `glass.rs`: a click in `Dock::press` that calls `Dock::open_widget`,
 as `show_heat` does. `press` still takes every widget panel for the temperatures (`Part::Heat`).

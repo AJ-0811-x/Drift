@@ -4,7 +4,7 @@
 use super::{still::Soft, window};
 use crate::draw::Picture;
 use windows::{
-    core::{Error, IUnknown, Result},
+    core::{Error, IUnknown, Interface, Result},
     Win32::{
         Foundation::HWND,
         Graphics::{Direct2D::Common::D2D_RECT_F, DirectComposition::*},
@@ -51,13 +51,21 @@ impl Sheet {
 pub struct Cut {
     pub from: [i32; 4],
     pub to: [f32; 4],
+    /// How strong it is, from 0 to 1.
+    pub clear: f32,
 }
 
 impl Cut {
     /// A whole picture with its upper left corner there, made so wide.
     pub fn whole([x, y, w, h]: [i32; 4], left: f32, top: f32, wide: f32) -> Cut {
         let one = wide / w as f32; // the clear pixels around it come along
-        Cut { from: [x - 1, y - 1, w + 2, h + 2], to: [left - one, top - one, (w + 2) as f32 * one, (h + 2) as f32 * one] }
+        Cut { from: [x - 1, y - 1, w + 2, h + 2], to: [left - one, top - one, (w + 2) as f32 * one, (h + 2) as f32 * one], clear: 1.0 }
+    }
+
+    /// A whole picture stretched to this place.
+    pub fn fit([x, y, w, h]: [i32; 4], [left, top, wide, high]: [f32; 4], clear: f32) -> Cut {
+        let (a, b) = (wide / w as f32, high / h as f32);
+        Cut { from: [x - 1, y - 1, w + 2, h + 2], to: [left - a, top - b, (w + 2) as f32 * a, (h + 2) as f32 * b], clear }
     }
 }
 
@@ -160,12 +168,16 @@ impl Stage {
                 if new == *now {
                     continue;
                 }
+                let old = now.map_or(1.0, |c| c.clear);
                 *now = new;
-                let Cut { from, to: [left, top, wide, high] } = new.unwrap_or(Cut { from: [0, 0, 1, 1], to: [0.0; 4] }); // of no size when it is not needed
+                let Cut { from, to: [left, top, wide, high], clear } = new.unwrap_or(Cut { from: [0, 0, 1, 1], to: [0.0; 4], clear: 1.0 }); // of no size when it is not needed
                 let [x, y, w, h] = from.map(|v| v as f32);
                 let (a, b) = (wide / w, high / h);
                 piece.SetClip2(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h })?;
                 piece.SetTransform2(&Matrix3x2 { M11: a, M12: 0.0, M21: 0.0, M22: b, M31: left - x * a, M32: top - y * b })?;
+                if clear != old {
+                    piece.cast::<IDCompositionVisual3>()?.SetOpacity2(clear)?;
+                }
             }
             self.device.Commit()
         }
@@ -194,7 +206,7 @@ mod tests {
         let (mut put, mut cut) = (Picture::new(20, 12), Picture::new(20, 12));
         for (p, place, x, y) in [(&red, places[0], 2, 1), (&blue, places[1], 5, 4)] {
             put.put(p, x, y);
-            let Cut { from, to } = Cut::whole(place, x as f32, y as f32, p.w as f32);
+            let Cut { from, to, .. } = Cut::whole(place, x as f32, y as f32, p.w as f32);
             cut.cut(&sheet.all, from, to);
         }
         assert!(put == cut);

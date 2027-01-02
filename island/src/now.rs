@@ -1,6 +1,7 @@
 //! Everything the island knows at this moment. The sources fill it, and the pictures are drawn from it.
 use crate::{
     draw::{over, Picture},
+    claude::{Agent, Does},
     show::{Below, Form, Thing},
     watch::Seen,
     window::Core,
@@ -15,6 +16,10 @@ const AFTER: u64 = 5 * MINUTE;
 const PAUSED: u64 = 30_000;
 /// An app that takes another microphone lets go of the first one for a moment, and that is no end of the call.
 pub const HANGS: u64 = 1500;
+/// The way back to the window before stays for so long.
+pub const RETURNS: u64 = 10 * MINUTE;
+/// From so many percent on, downwards, the line says how much of Claude's week is left.
+const NEAR: u8 = 20;
 /// A timer that ended stays for so long, or until somebody ends it.
 const ENDED: u64 = MINUTE;
 
@@ -163,7 +168,7 @@ impl Call {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Meeting {
     pub title: String,
     pub start: u64,
@@ -196,14 +201,14 @@ impl Timer {
     }
 }
 
-#[derive(Default)]
-pub struct Copying {
-    pub percent: u8,
-    /// What Windows says about it: "Copying 12 items", and "About 2 minutes left". Empty until it was asked.
-    pub what: String,
-    pub left: String,
-    /// Windows' own window for it.
+/// The window that was in front before a click led to an agent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Back {
     pub window: isize,
+    /// Its process and thread. Windows can give the number of a closed window to a new one.
+    pub owner: [u32; 2],
+    pub title: String,
+    pub since: u64,
 }
 
 #[derive(Clone, Default)]
@@ -225,7 +230,7 @@ pub struct Music {
     pub can: [bool; 3],
     /// Since when it is paused.
     pub paused: u64,
-    /// The colour of its bars, from the picture. 0 without one.
+    /// The colour of its length, from the picture. 0 without one.
     pub tint: u32,
 }
 
@@ -233,6 +238,12 @@ impl Music {
     /// How far it is at this time.
     pub fn at(&self, time: u64) -> u64 {
         (self.at + if self.playing { (time.saturating_sub(self.told) as f64 * self.rate as f64) as u64 } else { 0 }).min(self.length)
+    }
+
+    /// The same for a widget of the dock.
+    pub fn bare(&self) -> crate::Song {
+        let (Music { title, artist, .. }, cover) = (self.clone(), self.picture.as_ref().map_or(vec![], |p| p.sized(crate::COVER, crate::COVER).px));
+        crate::Song { title, artist, playing: self.playing, at: self.at, told: self.told, length: self.length, rate: self.rate, can: self.can, cover }
     }
 
     /// Nothing that a person could see is different. It may be a second ahead or behind.
@@ -280,21 +291,11 @@ pub struct Arrived {
 /// What shows only for a moment.
 #[derive(Clone, Debug, PartialEq)]
 pub enum News {
-    /// 0 to 100, and whether it is muted.
-    Volume(u8, bool),
-    Brightness(u8),
-    /// The charger is in or out, and how full the battery is.
-    Power(bool, u8),
+    /// How full the battery still is.
     Low(u8),
-    /// A Bluetooth device, and its battery when it is known.
-    Joined(String, Option<u8>),
     TimeUp,
     /// The name of an own button, what happened, and whether that is a problem.
     Own(String, &'static str, bool),
-    /// A turn of Claude ended.
-    Finished(String),
-    /// Claude waits for the person.
-    Asks(String),
     Message(Arrived),
     /// A newer version of Drift Taskbar is out.
     Version(String),
@@ -305,33 +306,67 @@ pub struct Now {
     pub time: u64,
     /// The microphone is off because of us.
     pub muted: bool,
-    /// Beside the time the battery stands, not the temperature.
-    pub battery_first: bool,
+    /// The dock shows the time already.
+    pub clock: bool,
     /// Every microphone is off already, not by the island.
     pub deaf: bool,
     pub call: Option<Call>,
     /// The next ones, in their order.
     pub meetings: Vec<Meeting>,
     pub timer: Option<Timer>,
-    pub copying: Option<Copying>,
     pub music: Option<Music>,
     pub uses: Uses,
     pub messages: Vec<Waiting>,
     pub news: Option<News>,
-    /// Degrees of the processor, and when the dock told them.
-    pub heat: Option<(u8, u64)>,
     pub battery: Option<u8>,
-    /// Claude waits for an answer: the line is amber.
-    pub waiting: bool,
-    /// Percent of Claude's week that is used.
+    /// The agents of Claude in T3 Code. Empty without them, and then nothing about them shows.
+    pub agents: Vec<Agent>,
+    pub back: Option<Back>,
+    /// Percent of Claude's week that is left.
     pub week: Option<(u8, u64)>,
     /// Who is working. None: there is nothing that could tell it, or nobody looked yet.
     pub team: Option<Vec<crate::claude::Project>>,
     /// The own buttons of the person.
     pub own: Vec<crate::own::Tile>,
+    /// What the person closed, and how it looked then. It stays away until it looks different.
+    pub closed: Vec<(Thing, String)>,
+    /// The mouse lies on the piece, so it shows its cross.
+    pub under: bool,
 }
 
 impl Now {
+    /// What makes a thing new again after the person closed it. None: it has another way to stay away.
+    fn mark(&self, thing: Thing) -> Option<String> {
+        match thing {
+            Thing::Call => self.call.as_ref().map(|c| format!("{} {} {} {}", c.app, c.since, c.muted, c.quiet == Some(true))),
+            Thing::Meeting => self.meeting().map(|m| format!("{} {}", m.start, self.time >= m.start)),
+            Thing::Music => self.music.as_ref().map(|m| format!("{} {}", m.app, m.title)),
+            Thing::Privacy => Some(format!("{:?}", (&self.uses.microphone, &self.uses.camera))),
+            _ => None,
+        }
+    }
+
+    /// The person closed it. That changes only what shows, never the thing itself.
+    pub fn close(&mut self, thing: Thing) {
+        if thing == Thing::Call {
+            self.close(Thing::Privacy); // a call uses the microphone itself, and does not come back as that
+        }
+        if let Some(mark) = self.mark(thing) {
+            self.closed.retain(|c| c.0 != thing);
+            self.closed.push((thing, mark));
+        }
+    }
+
+    fn closed(&self, thing: Thing) -> bool {
+        self.mark(thing).is_some_and(|mark| self.closed.iter().any(|c| c.0 == thing && c.1 == mark))
+    }
+
+    /// What has changed since it was closed shows again, also when it changes back.
+    pub fn forget(&mut self) {
+        let closed = std::mem::take(&mut self.closed);
+        self.closed = closed.into_iter().filter(|c| self.mark(c.0).as_ref() == Some(&c.1)).collect();
+    }
+
     /// The app in which the person is muted, when the microphone itself is on. Only while its button is seen: red is a promise.
     pub fn quiet(&self) -> Option<&str> {
         self.muted_in().filter(|c| !c.lost).map(|c| c.app.as_str())
@@ -356,14 +391,58 @@ impl Now {
         let ended = |t: &Timer| t.paused.is_none() && self.time >= t.end + ENDED;
         let all = [
             (Thing::Call, self.call.as_ref().is_some_and(|c| c.over == 0 || self.time < c.over + HANGS)),
+            (Thing::Back, self.back.as_ref().is_some_and(|b| self.time < b.since + RETURNS)),
+            (Thing::Needs, self.needs().is_some()),
             (Thing::Meeting, self.meeting().is_some()),
             (Thing::Timer, self.timer.as_ref().is_some_and(|t| !ended(t))),
-            (Thing::Copying, self.copying.is_some()),
-            (Thing::Music, self.music.as_ref().is_some_and(|m| m.playing || self.time < m.paused + PAUSED)),
             (Thing::Privacy, self.uses != Uses::default()),
             (Thing::Messages, !self.messages.is_empty()),
         ];
-        all.into_iter().filter(|(_, on)| *on).map(|(thing, _)| thing).collect()
+        all.into_iter().filter(|(thing, on)| *on && !self.closed(*thing)).map(|(thing, _)| thing).collect()
+    }
+
+    /// Music plays, or was paused a moment ago. It shows only when the mouse is on the line.
+    pub fn plays(&self) -> bool {
+        !self.closed(Thing::Music) && self.music.as_ref().is_some_and(|m| m.playing || self.time < m.paused + PAUSED)
+    }
+
+    /// Others can see the island although the person does not want that: no names of projects, chats, windows, people and meetings.
+    pub fn nameless(&mut self) {
+        for a in &mut self.agents {
+            (a.name, a.title) = ("Claude".into(), "the chat".into());
+        }
+        if let Some(back) = &mut self.back {
+            back.title = "the last window".into();
+        }
+        for m in &mut self.meetings {
+            m.title = "Meeting".into();
+        }
+        if let Some(News::Message(m)) = &mut self.news {
+            (m.place, m.from) = ("New message".into(), String::new());
+        }
+        self.team = None;
+    }
+
+    /// The agent that waits longest and that the person has not looked at yet.
+    pub fn needs(&self) -> Option<&Agent> {
+        self.agents.iter().filter(|a| a.does == Does::Needs && !a.seen).min_by_key(|a| a.since)
+    }
+
+    /// Names of the call and of the question, for how long they are told. Another one, and a microphone that goes off or on, is told again.
+    pub fn told(&self) -> [Option<String>; 2] {
+        let off = self.muted || self.call.as_ref().is_some_and(|c| c.quiet == Some(true));
+        let call = self.call.as_ref().filter(|c| c.over == 0);
+        [call.map(|c| format!("{} {off}", c.app)), self.needs().map(|a| format!("{} {}", a.id, a.since))]
+    }
+
+    /// How many agents work, are done, and wait.
+    pub fn agents(&self) -> [usize; 3] {
+        [Does::Works, Does::Done, Does::Needs].map(|d| self.agents.iter().filter(|a| a.does == d).count())
+    }
+
+    /// What is left of Claude's week in percent, once it is worth a word.
+    pub fn week_near(&self) -> Option<u8> {
+        self.week.filter(|w| w.0 <= NEAR && self.time < w.1.saturating_mul(1000)).map(|w| w.0)
     }
 
     /// The one that comes next, or has just begun.
@@ -382,7 +461,10 @@ impl Now {
         let timer = self.timer.iter().filter(|t| t.paused.is_none()).flat_map(|t| [t.end, t.end + ENDED]);
         let music = self.music.iter().filter(|m| !m.playing).map(|m| m.paused + PAUSED);
         let call = self.call.iter().filter(|c| c.over > 0).map(|c| c.over + HANGS);
-        meetings.chain(timer).chain(music).chain(call).filter(|t| *t > self.time).min()
+        let back = self.back.iter().map(|b| b.since + RETURNS);
+        // A closed meeting comes back when it begins.
+        let begins = self.closed.iter().filter(|c| c.0 == Thing::Meeting).flat_map(|_| self.meetings.iter().map(|m| m.start));
+        meetings.chain(timer).chain(music).chain(call).chain(back).chain(begins).filter(|t| *t > self.time).min()
     }
 
     /// ms until this form has to be drawn again, because it shows a time or a part of something.
@@ -394,21 +476,22 @@ impl Now {
                 // A ring without a number needs only as many steps as it has pixels.
                 if words { (t.left(self.time) - 1) % 1000 + 1 } else { (t.whole / 60).max(1000) }
             }),
+            Thing::Needs if words => self.needs().map(|a| MINUTE - self.time.saturating_sub(a.since) % MINUTE),
             Thing::Music if large => self.music.as_ref().filter(|m| m.playing && m.at(self.time) < m.length).map(|m| 1000 - m.at(self.time) % 1000),
             _ => None,
         };
         let minute = MINUTE - self.time % MINUTE;
         match form {
             Form::Small(main, beside) => {
-                let clock = matches!(main, Thing::Music | Thing::Privacy | Thing::Messages).then_some(minute);
+                let clock = matches!(main, Thing::Privacy | Thing::Messages).then_some(minute);
                 second(main, false, true).into_iter().chain(beside.and_then(|t| second(t, false, false))).chain(clock).min()
             }
             Form::Tools => second(Thing::Timer, true, true).into_iter().chain([minute]).min(),
             Form::Large(thing) => second(thing, true, true),
             Form::Tiny(thing) => second(thing, false, false),
-            Form::Brief(crate::show::Bit::Runs(thing), _) => second(thing, false, true),
-            Form::Clock | Form::Chart => Some(minute),
-            Form::News | Form::Away | Form::Line | Form::Brief(..) => None,
+            Form::Brief(thing, _) => second(thing, false, true),
+            Form::Chart => Some(minute),
+            Form::News | Form::Away | Form::Line => None,
         }
     }
 }
@@ -457,33 +540,30 @@ pub fn invent(core: &mut Core, what: &str) {
         "call" => n.call = Some(Call { app: "Zoom".into(), since: time - 754_000, window: 1, ..Call::default() }),
         "meeting" => n.meetings = vec![Meeting { title: "Design review".into(), start: time + 8 * MINUTE, end: time + 38 * MINUTE, join: Some("https://meet.google.com/abc-defg-hij".into()) }],
         "timer" => core.timer(number.unwrap_or(252) as u32),
-        "copying" => n.copying = Some(Copying { percent: number.unwrap_or(37) as u8, what: "Copying 128 items".into(), left: "About 2 minutes left".into(), window: 0 }),
         "microphone" => n.uses.microphone = Some("Zoom".into()),
         "camera" => n.uses.camera = Some("Zoom".into()),
-        "volume" => core.news(News::Volume(number.unwrap_or(62) as u8, false)),
-        "brightness" => core.news(News::Brightness(number.unwrap_or(90) as u8)),
-        "charger" => core.news(News::Power(true, number.unwrap_or(80) as u8)),
         "battery" => core.news(News::Low(number.unwrap_or(20) as u8)),
-        "bluetooth" => core.news(News::Joined("Mina's headphones".into(), Some(80))),
-        "finished" => core.news(News::Finished("Drift".into())),
-        "asks" => {
-            n.waiting = true;
-            core.news(News::Asks("Drift".into()))
+        "agents" => {
+            core.claude.0 = crate::claude::invented(time, 2, 1, number.unwrap_or(0) as usize);
+            core.show_claude();
         }
+        "back" => n.back = Some(Back { window: 1, owner: [1; 2], title: "Harbour plan - Writer".into(), since: time }),
         "buttons" => n.own = crate::own::invented(number.unwrap_or(6) as usize),
         "messages" => n.messages = messages(),
         "message" => {
             n.messages = messages();
             core.news(News::Message(Arrived { id: "a".into(), place: "#harbour".into(), from: "Mina".into() }))
         }
-        "version" => core.news(News::Version("1.3.0".into())),
-        "week" => n.week = Some((number.unwrap_or(85) as u8, u64::MAX)),
+        "version" => core.news(News::Version("1.4.0".into())),
+        "week" => {
+            core.claude.1 = [None, Some((number.unwrap_or(15) as u8, u64::MAX))];
+            core.show_claude();
+        }
         "team" => n.team = Some(crate::claude::made_up(time)),
-        "heat" => n.heat = Some((number.unwrap_or(54) as u8, time)),
         "free" => core.invented = Some(Below::Free),
         "bar" => core.invented = Some(Below::Bar),
         "full" => core.invented = Some(Below::Full),
-        _ => *n = Now::default(),
+        _ => (*n, core.claude) = Default::default(),
     }
     core.look();
 }
@@ -491,6 +571,51 @@ pub fn invent(core: &mut Core, what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_closed_stays_away_until_something_new_happens_in_it() {
+        let mut now = Now {
+            time: 5 * MINUTE,
+            call: Some(Call { app: "Zoom".into(), since: 1, ..Call::default() }),
+            meetings: vec![Meeting { start: 10 * MINUTE, end: 40 * MINUTE, ..Meeting::default() }],
+            music: Some(Music { title: "One".into(), playing: true, ..Music::default() }),
+            uses: Uses { microphone: Some("Recorder".into()), camera: None },
+            ..Now::default()
+        };
+        assert_eq!(now.running(), [Thing::Call, Thing::Meeting, Thing::Privacy]);
+        now.close(Thing::Call);
+        assert_eq!(now.running(), [Thing::Meeting], "the microphone of a closed call is no news");
+        for t in [Thing::Meeting, Thing::Privacy, Thing::Music] {
+            now.close(t);
+        }
+        now.forget();
+        assert!(now.running().is_empty() && !now.plays());
+        assert!(now.call.as_ref().is_some_and(|c| c.over == 0) && now.music.is_some() && !now.muted, "only hidden");
+        assert_eq!(now.next(), Some(10 * MINUTE), "a closed meeting comes back when it begins");
+        now.call.as_mut().unwrap().quiet = Some(true);
+        now.music.as_mut().unwrap().title = "Two".into();
+        now.uses.camera = Some("Recorder".into());
+        now.time = 10 * MINUTE;
+        now.forget();
+        assert_eq!((now.running(), now.plays()), (vec![Thing::Call, Thing::Meeting, Thing::Privacy], true));
+        now.close(Thing::Call);
+        for quiet in [Some(false), Some(true)] {
+            now.call.as_mut().unwrap().quiet = quiet;
+            now.forget();
+        }
+        assert!(now.running().contains(&Thing::Call), "it changed, and changed back");
+    }
+
+    #[test]
+    fn a_closed_call_hides_its_own_microphone_and_no_new_one() {
+        let mut now = Now { call: Some(Call { app: "Zoom".into(), since: 1, ..Call::default() }), uses: Uses { microphone: Some("Zoom".into()), camera: None }, ..Now::default() };
+        now.close(Thing::Call);
+        now.forget();
+        assert!(now.running().is_empty());
+        now.uses.camera = Some("Recorder".into());
+        now.forget();
+        assert_eq!(now.running(), [Thing::Privacy]);
+    }
 
     #[test]
     fn only_a_call_that_ended_without_mute_is_left() {
@@ -694,11 +819,11 @@ mod tests {
         let music = Music { paused: 1000, ..Music::default() };
         let timer = Timer { end: 5000, paused: None, whole: 5000, told: false };
         let mut now = Now { time: 1000, music: Some(music), timer: Some(timer), ..Now::default() };
-        assert_eq!((now.running(), now.next()), (vec![Thing::Timer, Thing::Music], Some(5000)));
+        assert_eq!((now.running(), now.plays(), now.next()), (vec![Thing::Timer], true, Some(5000)));
         now.time = 5000;
-        assert_eq!((now.running().len(), now.next()), (2, Some(31_000)), "its end can be seen");
+        assert_eq!((now.running().len(), now.next()), (1, Some(31_000)), "its end can be seen");
         now.time = 31_000;
-        assert_eq!((now.running(), now.next()), (vec![Thing::Timer], Some(65_000)));
+        assert_eq!((now.running(), now.plays(), now.next()), (vec![Thing::Timer], false, Some(65_000)));
         now.time = 65_000;
         assert_eq!((now.running(), now.next()), (vec![], None));
         now.timer = Some(Timer { end: 0, paused: Some(9000), whole: 9000, told: false });
@@ -713,15 +838,53 @@ mod tests {
         assert_eq!(now.tick(small), Some(700), "4.7 s are left and it says 0:05, at 4.0 it says 0:04");
         now.time = 11_000;
         assert_eq!((now.tick(small), now.tick(Form::Tiny(Thing::Timer))), (Some(1000), Some(10_000)), "a line needs only one step for each pixel");
-        assert_eq!(now.tick(Form::Brief(crate::show::Bit::Runs(Thing::Timer), None)), Some(1000), "over a title bar its seconds can be read");
+        assert_eq!(now.tick(Form::Brief(Thing::Timer, None)), Some(1000), "over a title bar its seconds can be read");
         now.call = Some(Call { app: "Zoom".into(), since: 10_250, ..Call::default() });
         assert_eq!(now.tick(Form::Small(Thing::Call, Some(Thing::Timer))), Some(250));
         now.music = Some(Music { playing: true, at: 500, told: 11_000, length: 9000, rate: 1.0, ..Music::default() });
-        assert_eq!((now.tick(Form::Small(Thing::Music, None)), now.tick(Form::Large(Thing::Music))), (Some(MINUTE - now.time % MINUTE), Some(500)), "a small one shows only the time of day");
+        assert_eq!(now.tick(Form::Large(Thing::Music)), Some(500));
         now.meetings = vec![Meeting { start: 11_000 + 8 * MINUTE - 1, end: 0, ..Meeting::default() }];
         assert_eq!(now.tick(Form::Small(Thing::Meeting, None)), Some(MINUTE - 1), "from 8 min to 7 min");
         now.time = 15_000;
         assert_eq!(now.tick(small), None, "it ended");
-        assert_eq!((now.tick(Form::Line), now.tick(Form::Clock)), (None, Some(45_000)), "the line never, the clock at the next minute");
+        assert_eq!((now.tick(Form::Line), now.tick(Form::Chart)), (None, Some(45_000)), "the line never, the list at the next minute");
+    }
+
+    #[test]
+    fn agents_are_counted_and_the_one_that_waits_longest_comes_first() {
+        let time = 100 * MINUTE;
+        let mut now = Now { time, agents: crate::claude::invented(time, 2, 1, 2), ..Now::default() };
+        assert_eq!((now.agents(), now.running()), ([2, 1, 2], vec![Thing::Needs]));
+        let first = now.needs().unwrap().clone();
+        assert!(now.agents.iter().filter(|a| a.does == crate::claude::Does::Needs).all(|a| a.since >= first.since));
+        assert_eq!(now.tick(Form::Small(Thing::Needs, None)), Some(MINUTE - (time - first.since) % MINUTE));
+        now.agents.iter_mut().for_each(|a| a.seen = true);
+        assert_eq!((now.running(), now.agents()), (vec![], [2, 1, 2]), "seen: no pill, and still on the line");
+        now.back = Some(Back { window: 1, owner: [1; 2], title: "Letter".into(), since: time });
+        assert_eq!((now.running(), now.next()), (vec![Thing::Back], Some(time + RETURNS)));
+        now.time += RETURNS;
+        assert_eq!(now.running(), vec![], "the way back goes by itself");
+    }
+
+    #[test]
+    fn without_names_an_agent_still_waits() {
+        let mut now = Now { agents: crate::claude::invented(MINUTE, 1, 0, 1), team: Some(crate::claude::made_up(0)), ..Now::default() };
+        now.back = Some(Back { window: 1, owner: [1; 2], title: "Letter".into(), since: 0 });
+        now.meetings = vec![Meeting { title: "Design review".into(), start: 5, join: Some("link".into()), ..Meeting::default() }];
+        now.news = Some(News::Message(Arrived { id: "a".into(), place: "#design".into(), from: "Ada".into() }));
+        let (chat, before) = (now.needs().unwrap().id.clone(), now.agents());
+        now.nameless();
+        assert_eq!(now.meetings, [Meeting { title: "Meeting".into(), start: 5, join: Some("link".into()), ..Meeting::default() }]);
+        assert_eq!(now.news, Some(News::Message(Arrived { id: "a".into(), place: "New message".into(), from: String::new() })));
+        assert!(now.agents.iter().all(|a| a.name == "Claude" && a.title == "the chat") && now.team.is_none());
+        assert_eq!((now.back.as_ref().map(|b| (b.window, &b.title[..])), now.agents(), &now.needs().unwrap().id), (Some((1, "the last window")), before, &chat));
+    }
+
+    #[test]
+    fn the_week_is_told_from_twenty_percent_left_on() {
+        let mut now = Now { week: Some((21, u64::MAX)), ..Now::default() };
+        assert!(now.week_near().is_none());
+        now.week = Some((20, u64::MAX));
+        assert_eq!(now.week_near(), Some(20));
     }
 }

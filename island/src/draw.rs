@@ -1,6 +1,7 @@
 //! Pictures, drawn on the processor: 32 bits a pixel, colours already multiplied with their alpha, as Windows wants them.
 //! The colours given to these functions are 0xAARRGGBB and not multiplied yet. The text comes from DirectWrite, which takes 0.25 MB.
 //! Direct2D could draw all of this too, but it takes 4 MB, and the whole island may have 5.
+use crate::look;
 use std::{cell::RefCell, f32::consts::TAU};
 use windows::{
     core::{implement, w, ComObject, IUnknownImpl, Interface, Ref, Result, BOOL, PCWSTR},
@@ -8,14 +9,13 @@ use windows::{
 };
 
 pub const WHITE: u32 = 0xffff_ffff;
-pub const GREY: u32 = 0xffa1_a1a6;
-pub const GREEN: u32 = 0xff30_d158;
-pub const ORANGE: u32 = 0xffff_9f0a;
-pub const RED: u32 = 0xffff_453a;
+pub const GREY: u32 = look::ISLAND_SOFT;
+pub const GREEN: u32 = look::CALL;
+pub const ORANGE: u32 = look::NEEDS;
+pub const RED: u32 = look::OFF;
 /// The red of the line while nobody can see whether the person is still muted.
 pub const DIM: u32 = 0xff8c_3029;
-pub const BLUE: u32 = 0xff40_9cff;
-pub const PURPLE: u32 = 0xffbf_5af2;
+pub const BLUE: u32 = look::WORKS;
 
 /// `part` (0 to 1) of a colour over a pixel.
 pub fn over(under: u32, colour: u32, part: f32) -> u32 {
@@ -243,27 +243,6 @@ impl Pen {
     pub fn sign(&self, sign: &str, size: f32) -> Words {
         let words = self.write(self.fonts[2], sign, size, 400, size as i32 * 2).unwrap_or_default();
         Words { middle: words.base - words.h / 2, ..words }
-    }
-
-    /// The same with its closed lines filled, as the signs on a phone are.
-    pub fn solid(&self, sign: &str, size: f32) -> Words {
-        const FINE: i32 = 8; // drawn so many times bigger, so that no thin line has a hole
-        let big = self.sign(sign, size * FINE as f32);
-        let (mut outside, mut next) = (vec![false; big.strength.len()], vec![[0, 0]]);
-        while let Some([x, y]) = next.pop() {
-            let i = (y * big.w + x) as usize;
-            if x >= 0 && y >= 0 && x < big.w && y < big.h && !outside[i] && big.strength[i] < 128 {
-                outside[i] = true;
-                next.extend([[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]);
-            }
-        }
-        let (w, h) = ((big.w + FINE - 1) / FINE, (big.h + FINE - 1) / FINE);
-        let mut sum = vec![0u32; (w * h) as usize];
-        for (i, strength) in big.strength.iter().enumerate() {
-            let (x, y) = (i as i32 % big.w / FINE, i as i32 / big.w / FINE);
-            sum[(y * w + x) as usize] += if outside[i] { *strength as u32 } else { 255 };
-        }
-        Words { w, h, base: h, middle: h - h / 2, strength: sum.into_iter().map(|s| (s / (FINE * FINE) as u32) as u8).collect() }
     }
 
     fn write(&self, font: PCWSTR, text: &str, size: f32, weight: i32, most: i32) -> Result<Words> {

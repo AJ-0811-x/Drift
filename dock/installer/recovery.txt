@@ -9,7 +9,7 @@ Try this first
    "%LOCALAPPDATA%\Drift Taskbar\drift-taskbar.exe" --undo
 
 It closes Drift Taskbar, shows the normal Windows taskbar, gives your own
-settings for hiding and flashing back, and removes the startup entry.
+settings for hiding, flashing and size back, and removes the startup entry.
 Your pinned apps and other choices stay. It works without showing a window,
 and it can take up to a minute.
 
@@ -30,6 +30,13 @@ The taskbar keeps hiding
 Apps do not flash on the taskbar any more when they want attention
    On the same page, switch "Show flashing on taskbar apps" on.
 
+The taskbar and its icons stay small
+   Press Windows key + R, paste this line and press Enter:
+
+   reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v TaskbarSize /f
+
+   The taskbar has its normal size again, at the latest when you sign in again.
+
 It still starts with the computer
    Open Settings > Apps > Startup and switch "Drift Taskbar" off.
 
@@ -49,6 +56,8 @@ Everything Drift Taskbar changes in Windows
 - Windows' own setting "Automatically hide the taskbar", only while it runs and
   only if you switched it on. Together with it "Show flashing on taskbar apps"
   is off, or every app that wants attention would bring the taskbar back.
+- The size of the taskbar ("TaskbarSize"), only while it runs and only if you
+  chose "Small".
 - With Glass, the taskbar is hidden on every screen and "Automatically hide the
   taskbar" is on, only while it runs.
 - One startup entry named "Drift Taskbar", only if you switched it on.

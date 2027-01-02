@@ -33,6 +33,8 @@ const MOST: usize = 5_000_000;
 /// So much of the future is remembered, for the time without a connection.
 const AHEAD: u64 = 86_400_000;
 
+type Tells = Box<dyn Fn(Option<Vec<Meeting>>) + Send>;
+
 /// What stands before the name of the calendar in the password store.
 fn before() -> &'static str {
     if drift_common::test_dir().is_some() { "Drift Taskbar test calendar: " } else { "Drift Taskbar calendar: " }
@@ -190,10 +192,21 @@ pub struct Calendar(Arc<AtomicBool>);
 
 impl Calendar {
     pub fn new(tell: Tell) -> Calendar {
+        Calendar::telling(Box::new(move |all| {
+            _ = tell.tell(move |core| {
+                let soon = drift_common::now() + AHEAD;
+                core.now.meetings = all.iter().flatten().filter(|m| m.start < soon).cloned().collect();
+                core.calendar = all;
+            })
+        }))
+    }
+
+    /// Tells the meetings of today and tomorrow. None: no calendar could be read.
+    pub fn telling(tell: Tells) -> Calendar {
         Calendar::start(tell, fetch)
     }
 
-    fn start(tell: Tell, fetch: fn(&str) -> Result<Vec<u8>>) -> Calendar {
+    fn start(tell: Tells, fetch: fn(&str) -> Result<Vec<u8>>) -> Calendar {
         let over = Arc::new(AtomicBool::new(false));
         let own = over.clone();
         let _ = std::thread::Builder::new().name("calendar".into()).spawn(move || read(tell, own, fetch));
@@ -208,8 +221,9 @@ impl Drop for Calendar {
     }
 }
 
-fn read(tell: Tell, over: Arc<AtomicBool>, fetch: fn(&str) -> Result<Vec<u8>>) {
-    let (mut known, mut told): (HashMap<String, Vec<Meeting>>, Vec<Meeting>) = Default::default();
+fn read(tell: Tells, over: Arc<AtomicBool>, fetch: fn(&str) -> Result<Vec<u8>>) {
+    // Each with the time when it was read. `told` also has how many are near: one that comes near is news, too.
+    let (mut known, mut told): (HashMap<String, (u64, Vec<Meeting>)>, (Option<Vec<Meeting>>, usize)) = Default::default();
     let (mut list, mut due) = (0, Instant::now());
     while !over.load(Relaxed) {
         let seen = *CHANGED.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -223,21 +237,26 @@ fn read(tell: Tell, over: Arc<AtomicBool>, fetch: fn(&str) -> Result<Vec<u8>>) {
             let time = drift_common::now();
             for (name, link) in saved {
                 match fetch(&link) {
-                    Ok(body) => _ = known.insert(name, ical::meetings(&body, time.saturating_sub(3_600_000), time + AHEAD, &here)),
+                    Ok(body) => _ = known.insert(name, (time, ical::meetings(&body, time.saturating_sub(3_600_000), time + 2 * AHEAD, &here))),
                     Err(_) => due = due.min(Instant::now() + SOON), // what is known already stays
                 }
             }
+            // After a day without an answer nobody knows any more whether today is free.
+            known.retain(|_, (read, _)| time < *read + AHEAD);
             // The same meeting can be in two calendars.
-            let mut all: Vec<Meeting> = known.values().flatten().cloned().collect();
+            let mut all: Vec<Meeting> = known.values().flat_map(|(_, all)| all).cloned().collect();
             all.sort_by(|a, b| (a.start, &a.title).cmp(&(b.start, &b.title)));
             all.dedup_by(|a, b| a.start == b.start && a.title == b.title);
-            if all != told && !over.load(Relaxed) {
-                told = all.clone();
-                tell.tell(move |core| core.now.meetings = all);
+            let near = all.iter().filter(|m| m.start < time + AHEAD).count();
+            let new = ((!known.is_empty()).then_some(all), near);
+            if new != told && !over.load(Relaxed) {
+                told = new;
+                tell(told.0.clone());
             }
         }
         let changed = CHANGED.0.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = CHANGED.1.wait_timeout_while(changed, due.saturating_duration_since(Instant::now()), |now| *now == seen);
+        // In short pieces: a wait stands still while the computer sleeps, `due` does not.
+        let _ = CHANGED.1.wait_timeout_while(changed, due.saturating_duration_since(Instant::now()).min(SOON), |now| *now == seen);
     }
 }
 
@@ -281,7 +300,7 @@ mod tests {
         let gone = |name: &str| unsafe { CredDeleteW(&HSTRING::from(format!("{}{name}", before())), CRED_TYPE_GENERIC, None) };
         _ = (gone("One"), gone("Two"));
         save("One", "https://example.org/one").unwrap();
-        let calendar = Calendar::start(Tell::new(std::sync::mpsc::channel().0, 0), read);
+        let calendar = Calendar::start(Box::new(|_| ()), read);
         next(&["one"]);
         next(&[]);
         save("Two", "https://example.org/two").unwrap();

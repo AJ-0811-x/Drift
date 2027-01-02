@@ -5,11 +5,12 @@ use crate::{
     glass::size,
     open_process,
     settings::{save_shows, saved_shows, words},
-    window::{self, Msg, Now, Tell, Window},
+    taskbar,
+    window::{self, widgets::Row, Msg, Now, Tell, Window},
 };
 use drift_common::{
     changes::{listed, wide, Changes},
-    data_dir, saved_problem, saved_trial, saved_wish, taskbar_window, test_dir, Request, Res, Wish, LOOKS,
+    data_dir, saved_desk, saved_problem, saved_trial, saved_wish, taskbar_window, test_dir, Request, Res, Wish, LOOKS,
 };
 use drift_island::Source;
 use drift_kit::{run, Options};
@@ -62,18 +63,37 @@ impl There {
         let asks = shows.on && shows.messages;
         Now {
             squeezed: wish.look == "glass" && size::squeezed(wish.parts.icon),
+            sizes: (taskbar::build() >= 26_300).then(|| self.changes.size_is_ours()),
+            screens: unsafe { GetSystemMetrics(SM_CMONITORS) } > 1,
             until,
             wish,
             startup: self.changes.startup_on(),
             changed: listed(&self.dir.join("taskbar-changes.json")),
             senders: (asks && programs).then(|| self.senders()),
             reach: if asks { drift_island::reach() } else { Default::default() },
+            exposed: shows.hidden && (shows.on && drift_island::exposed() || send(app::WIDGETS, app::EXPOSED, 0, 1_000) == Some(1)),
             shows,
             calendars: drift_island::calendars(),
             lost: buttons.as_ref().err().copied(),
             buttons: buttons.unwrap_or_default(),
+            widgets: self.widgets(),
             dir: Some(self.dir.clone()),
         }
+    }
+
+    fn widgets(&self) -> Vec<Row> {
+        let screens = unsafe { GetSystemMetrics(SM_CMONITORS) } > 1;
+        saved_desk(&self.dir).map(|desk| desk.widgets.iter().filter_map(|w| Row::read(w, screens)).collect()).unwrap_or_default()
+    }
+
+    /// The dock takes this widget away, or all. It does so a moment after its answer, so the file tells when it is done.
+    fn remove(&self, n: Option<u64>) -> Res<()> {
+        let (since, there) = (Instant::now(), || self.widgets().iter().any(|w| n.is_none_or(|n| w.n == n)));
+        let heard = send(app::WIDGETS, app::REMOVE, n.unwrap_or(0) as isize, 10_000) == Some(1);
+        while heard && there() && since.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if there() { Err("The dock did not remove it. Try again".into()) } else { Ok(()) }
     }
 
     fn senders(&self) -> Vec<Source> {
@@ -130,6 +150,9 @@ impl There {
                 window::buttons::tell(&self.dir, &tell)?;
                 done(send(app::ISLAND, 0, 0, 10_000), "The island does not answer. Try again")
             }
+            Tell::AddWidgets => done(send(app::WIDGETS, app::ADD, 0, 10_000), "The dock does not answer. Try again"),
+            Tell::RemoveWidget(n) => self.remove(Some(n)),
+            Tell::RemoveWidgets => self.remove(None),
             Tell::Try(_) => window::buttons::tell(&self.dir, &tell),
             Tell::Steps => {
                 app::recovery();

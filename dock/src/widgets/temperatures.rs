@@ -1,9 +1,10 @@
 //! What the panel above the chip shows: for every part of the computer a ring for its temperature and one for its use. Opened with "Show more" it also has
-//! a line for the last hour and the other numbers. A pin in the upper left corner keeps it open. A List in glass.rs is the window around it.
+//! a line for the last hour and the other numbers. A pin in the lower right corner keeps it open. A List in glass.rs is the window around it.
 use crate::{
     draw::{Picture, Words},
     glass::{Colours, Move, Screen},
     heat::{zone, Heat, HOUR, NONE, PARTS, ZONES},
+    look::{AROUND_BIG, ROW_BIG, SIGN, STROKE, TEXT},
     signs::Signs,
     widgets::{fields, Area, Entry, Event, Want, Widget},
 };
@@ -16,25 +17,25 @@ use std::{
 
 // All sizes for a screen at 100 %.
 const SIDE: f32 = 16.0;
-const TOP: f32 = 10.0;
-const HEAD: f32 = 20.0; // the names of the columns
-const ROW: f32 = 43.0;
-const RING: f32 = 38.0;
-const WIDE: f32 = 3.5; // the line of a ring
-const NAME: f32 = 98.0;
-const COLUMN: f32 = 56.0; // of a ring
-const LINE: f32 = 140.0;
-const LOW: f32 = 28.0; // how high the line of the last hour can go
-const GAP: f32 = 14.0;
-const MORE: f32 = 20.0; // one row of the numbers below
-/// How high the row at the lower end is that shows more or less.
-const BUTTON: f32 = 30.0;
+const TOP: f32 = 12.0;
+const ROW: f32 = 52.0;
+const RING: f32 = 44.0;
+const WIDE: f32 = 4.0; // the line of a ring
+const NAME: f32 = 112.0;
+const COLUMN: f32 = 60.0; // of a ring
+const LINE: f32 = 156.0;
+const LOW: f32 = 32.0; // how high the line of the last hour can go
+const GAP: f32 = 16.0;
+const MORE: f32 = 24.0; // one row of the numbers below
+const ABOVE: f32 = 12.0; // over them
+/// How high the row at the lower end is that shows more or less, and the pin beside it.
+const BUTTON: f32 = crate::look::ROW;
+/// The same with the space below it.
+const FOOT: f32 = BUTTON + AROUND_BIG;
 /// What the small panel says instead of NONE, which has no room there.
 const SHORT: &str = "No temperatures from HWiNFO";
 /// A ring starts at the lower left and ends at the lower right, as on a car.
 const TURN: [f32; 2] = [135.0, 270.0];
-/// Left, top, width, height of the pin.
-const PIN: [f32; 4] = [8.0, 5.0, 26.0, 26.0];
 /// The sign of the pin: an outline, and filled when pinned. Both fonts for signs have them.
 const PINS: [&str; 2] = ["\u{e718}", "\u{e842}"];
 /// How long the panel takes to grow or shrink, and a ring to its new number.
@@ -165,6 +166,7 @@ impl Widget for Temperatures {
         match event {
             Event::Hover(area) => self.hover = area,
             Event::Press(id) => (self.down, self.hover) = (Some(id), Some(id)),
+            Event::Wheel(_) => return Ok(Want::Nothing),
             // A release without a press counts too.
             Event::Release(area) => match (self.down.take(), area) {
                 (down, Some(MORE_ROW)) if down.is_none_or(|d| d == MORE_ROW) => {
@@ -199,10 +201,10 @@ impl Widget for Temperatures {
     /// The row at the lower end, the pin, and the rest.
     fn areas(&self, s: &Screen) -> Vec<Area> {
         let Ok([w, h]) = Widget::size(self, s) else { return vec![] };
-        let pin = if self.pinned { "Unpin" } else { "Pin: keep this open" };
+        let name = if self.pinned { "Unpin" } else { "Pin: keep this open" };
         vec![
-            Area { id: MORE_ROW, rect: [0, h - s.px(BUTTON), w, s.px(BUTTON)], name: button(self.open).into() },
-            Area { id: PIN_BUTTON, rect: PIN.map(|v| s.px(v)), name: pin.into() },
+            Area { id: MORE_ROW, rect: lower(s, [w, h]), name: button(self.open).into() },
+            Area { id: PIN_BUTTON, rect: pin(s, [w, h]), name: name.into() },
             Area { id: REST, rect: [0, 0, w, h], name: self.words() },
         ]
     }
@@ -213,19 +215,30 @@ impl Widget for Temperatures {
         let row = [self.hover == Some(MORE_ROW), pressed(MORE_ROW)];
         draw_kept(s, self.heat()?, c, p, at, self.openness(), self.open, row, &fills, &self.added);
 
-        let [x, y, w, h] = PIN.map(|v| s.px(v));
+        let [x, y, w, h] = pin(s, Widget::size(self, s)?);
         let ground = [at[0] + x, at[1] + y, w, h];
-        for _ in 0..(self.hover == Some(PIN_BUTTON)) as u8 + pressed(PIN_BUTTON) as u8 {
-            p.round_box(ground, 8.0 * s.scale, |_| c.track);
+        if self.hover == Some(PIN_BUTTON) {
+            p.round_box(ground, ROW_BIG * s.scale, |_| c.plate[pressed(PIN_BUTTON) as usize]);
         }
-        let sign = Words::sign(PINS[self.pinned as usize], 14.0 * s.scale, w);
+        let sign = Words::sign(PINS[self.pinned as usize], SIGN * s.scale, w);
         sign.draw(p, ground[0] + (w - sign.w) / 2, ground[1] + (h - sign.h) / 2, c.panel[0]);
         Ok(())
     }
 
     fn words(&self) -> String {
-        format!("Temperatures and use. {}", self.heat.as_ref().map_or_else(String::new, |heat| heat.words()))
+        let line = if self.open { " The lines show the last hour." } else { "" };
+        format!("Temperatures and use. {}{line}", self.heat.as_ref().map_or_else(String::new, |heat| heat.words()))
     }
+}
+
+/// The row at the lower end, and the pin right of it, in a panel of this size.
+fn lower(s: &Screen, [w, h]: [i32; 2]) -> [i32; 4] {
+    let [pin, ..] = pin(s, [w, h]);
+    [s.px(AROUND_BIG), h - s.px(FOOT), pin - s.px(4.0) - s.px(AROUND_BIG), s.px(BUTTON)]
+}
+
+fn pin(s: &Screen, [w, h]: [i32; 2]) -> [i32; 4] {
+    [w - s.px(FOOT), h - s.px(FOOT), s.px(BUTTON), s.px(BUTTON)]
 }
 
 /// What the row at the lower end says.
@@ -253,9 +266,9 @@ fn extra(heat: &Heat) -> usize {
 fn size(s: &Screen, heat: &Heat, openness: f32) -> [i32; 2] {
     let at_rest = |open: bool| {
         let more = if open { extra(heat) as f32 } else { 0.0 };
-        let below = if more > 0.0 { 2.0 * 8.0 + more * MORE } else { 0.0 } + if heat.told() { 0.0 } else { MORE };
+        let below = if more > 0.0 { ABOVE + more * MORE } else { 0.0 } + if heat.told() { 0.0 } else { MORE };
         let wide = 2.0 * SIDE + NAME + 2.0 * COLUMN + if open { GAP + LINE } else { 0.0 };
-        [s.px(wide), s.px(TOP + HEAD + parts(heat).len() as f32 * ROW + below + 4.0 + BUTTON)]
+        [s.px(wide), s.px(TOP + parts(heat).len() as f32 * ROW + below + AROUND_BIG + FOOT)]
     };
     let (small, big) = (at_rest(false), at_rest(true));
     std::array::from_fn(|n| between(small[n], big[n], openness))
@@ -279,36 +292,20 @@ fn draw_kept(s: &Screen, heat: &Heat, c: &Colours, p: &mut Picture, [x, y]: [i32
     let (scale, [wide, high]) = (s.scale, size(s, heat, openness));
     let px = |v: f32| s.px(v);
     let [ink, second] = c.panel;
-    let word = |text: &str, size: f32| Words::new(text, size * scale, wide - 2 * px(SIDE));
+    let word = |text: &str| Words::new(text, TEXT[0] * scale, wide - 2 * px(SIDE));
     let middle = |kind: usize| x + px(SIDE + NAME + (kind as f32 + 0.5) * COLUMN);
 
-    let head = y + px(TOP);
-    for kind in kinds(heat) {
-        let text = word(["Temperature", "Use"][kind], 11.0);
-        text.draw(p, middle(kind) - text.w / 2, head, second);
-    }
-
-    let mut top = head + px(HEAD);
+    let mut top = y + px(TOP);
     for part in parts(heat) {
         let centre = top + px(ROW) / 2;
         let warm = heat.now[part][0].map(|d| zone(part, d));
-        let name = word(PARTS[part].0, 13.0);
-        match warm {
-            Some(zone) => {
-                let (state, dot) = (word(ZONES[zone], 12.0), px(8.0));
-                let up = centre - (name.h + px(2.0) + state.h) / 2;
-                name.draw(p, x + px(SIDE), up, ink);
-                let low = up + name.h + px(2.0);
-                p.round_box([x + px(SIDE), low + (state.h - dot) / 2 + px(0.5), dot, dot], dot as f32 / 2.0, |_| c.zones[zone]);
-                state.draw(p, x + px(SIDE) + dot + px(6.0), low, second);
-            }
-            None if heat.told() => {
-                let state = word("No temperature", 12.0);
-                let up = centre - (name.h + px(2.0) + state.h) / 2;
-                name.draw(p, x + px(SIDE), up, ink);
-                state.draw(p, x + px(SIDE), up + name.h + px(2.0), second);
-            }
-            None => name.draw(p, x + px(SIDE), centre - name.h / 2, ink),
+        let name = word(PARTS[part].0);
+        if heat.told() {
+            let state = word(warm.map_or("No temperature", |zone| ZONES[zone]));
+            name.draw(p, x + px(SIDE), centre - px(TEXT[1]) + (px(TEXT[1]) - name.h) / 2, ink);
+            state.draw(p, x + px(SIDE), centre + (px(TEXT[1]) - state.h) / 2, second);
+        } else {
+            name.draw(p, x + px(SIDE), centre - name.h / 2, ink);
         }
         for kind in kinds(heat) {
             let value = heat.now[part][kind];
@@ -322,8 +319,8 @@ fn draw_kept(s: &Screen, heat: &Heat, c: &Colours, p: &mut Picture, [x, y]: [i32
 
     // "No temperatures" stands directly above the row at the lower end, as far from it as at rest.
     let below = |open: bool| {
-        let more = if open && extra(heat) > 0 { 2 * px(8.0) + extra(heat) as i32 * px(MORE) } else { 0 };
-        size(s, heat, open as u8 as f32)[1] - (px(TOP) + px(HEAD) + parts(heat).len() as i32 * px(ROW) + more)
+        let more = if open && extra(heat) > 0 { px(ABOVE) + extra(heat) as i32 * px(MORE) } else { 0 };
+        size(s, heat, open as u8 as f32)[1] - (px(TOP) + parts(heat).len() as i32 * px(ROW) + more)
     };
     let none = y + high - between(below(false), below(true), openness);
 
@@ -337,25 +334,25 @@ fn draw_kept(s: &Screen, heat: &Heat, c: &Colours, p: &mut Picture, [x, y]: [i32
         }
         let own = &cache.as_ref().expect("just made").2;
         // Until it is all there, it is cut off where the small panel has something else.
-        let part = if openness >= 1.0 { [wide, high] } else { [wide - px(SIDE), if heat.told() { high - px(BUTTON) } else { none - y }] };
+        let part = if openness >= 1.0 { [wide, high] } else { [wide - px(SIDE), if heat.told() { high - px(FOOT) } else { none - y }] };
         p.put_faded(own, x, y, part, openness);
     }
 
     if !heat.told() {
-        let long = Words::new(NONE, 12.0 * scale, i32::MAX);
-        let text = if long.w <= wide - 2 * px(SIDE) { long } else { word(SHORT, 12.0) };
+        let long = Words::new(NONE, TEXT[0] * scale, i32::MAX);
+        let text = if long.w <= wide - 2 * px(SIDE) { long } else { word(SHORT) };
         text.draw(p, x + px(SIDE), none, second);
     }
 
-    let [left, up, w, h] = [x + px(6.0), y + high - px(BUTTON), wide - 2 * px(6.0), px(BUTTON) - px(6.0)];
-    for _ in 0..row[0] as u8 + row[1] as u8 {
-        p.round_box([left, up, w, h], 8.0 * scale, |_| c.track);
+    let [left, up, w, h] = lower(s, [wide, high]);
+    if row[0] {
+        p.round_box([x + left, y + up, w, h], ROW_BIG * scale, |_| c.plate[row[1] as usize]);
     }
-    let (text, centre) = (word(button(open), 12.0), up + h / 2);
+    let (text, centre) = (word(button(open)), y + up + h / 2);
     text.draw(p, x + px(SIDE), centre - text.h / 2, ink);
     // An arrow up, because the panel grows upwards, and down to make it small again.
-    let (tip, half, tall) = ((x + wide - px(SIDE + 5.0)) as f32, 4.5 * scale, if open { 2.25 * scale } else { -2.25 * scale });
-    p.line(&[[tip - half, centre as f32 - tall], [tip, centre as f32 + tall], [tip + half, centre as f32 - tall]], 1.6 * scale, ink);
+    let (tip, half, tall) = ((x + px(SIDE) + text.w + px(12.0)) as f32, 4.5 * scale, if open { 2.25 * scale } else { -2.25 * scale });
+    p.line(&[[tip - half, centre as f32 - tall], [tip, centre as f32 + tall], [tip + half, centre as f32 - tall]], STROKE * scale, ink);
 }
 
 /// What only the big panel has: the last hour and the other numbers, laid out from its upper left corner `x`, `y`.
@@ -363,12 +360,10 @@ fn added(s: &Screen, heat: &Heat, c: &Colours, p: &mut Picture, [x, y]: [i32; 2]
     let (scale, [wide, _]) = (s.scale, size(s, heat, 1.0));
     let px = |v: f32| s.px(v);
     let [ink, second] = c.panel;
-    let word = |text: &str, size: f32| Words::new(text, size * scale, wide - 2 * px(SIDE));
+    let word = |text: &str| Words::new(text, TEXT[0] * scale, wide - 2 * px(SIDE));
     let first = kinds(heat).next().unwrap_or(1); // the lines are for the temperatures, or for the use when nobody knows one
     let line = x + wide - px(SIDE + LINE);
-    word("Last hour", 11.0).draw(p, line, y + px(TOP), second);
-
-    let mut top = y + px(TOP) + px(HEAD);
+    let mut top = y + px(TOP);
     for part in parts(heat) {
         let points: Vec<Option<i32>> = heat.hour.iter().map(|minute| minute[part][first]).collect();
         if points.iter().any(Option::is_some) {
@@ -381,15 +376,13 @@ fn added(s: &Screen, heat: &Heat, c: &Colours, p: &mut Picture, [x, y]: [i32; 2]
 
     let more = heat.more();
     if !more.is_empty() {
-        top += px(8.0);
-        p.round_box([x + px(SIDE), top, wide - 2 * px(SIDE), px(1.0)], 0.0, |_| c.track);
-        top += px(8.0);
+        top += px(ABOVE);
     }
     // Two columns, the first one is filled first.
     let (rows, half) = (more.len().div_ceil(2).max(1), (wide - 2 * px(SIDE) - px(28.0)) / 2);
     for (n, (name, value)) in more.iter().enumerate() {
         let (left, at) = (x + px(SIDE) + (n / rows) as i32 * (half + px(28.0)), top + (n % rows) as i32 * px(MORE));
-        let (name, value) = (word(name, 12.0), word(value, 12.0));
+        let (name, value) = (word(name), word(value));
         name.draw(p, left, at, second);
         value.draw(p, left + half - value.w, at, ink);
     }
@@ -404,7 +397,7 @@ fn ring(s: &Screen, c: &Colours, p: &mut Picture, [x, y]: [i32; 2], value: Optio
     let at = |value: i32| TURN[0] + TURN[1] * value.clamp(0, 100) as f32 / 100.0;
     p.arc(middle, [radius, wide], [at(0), at(100)], c.track);
     let Some(value) = value else {
-        let dash = Words::new("–", 12.0 * s.scale, s.px(RING));
+        let dash = Words::new("–", TEXT[0] * s.scale, s.px(RING));
         return dash.draw(p, x - dash.w / 2, y - dash.h / 2 + s.px(1.0), c.panel[1]);
     };
     if fill > 0.0 {
@@ -412,10 +405,11 @@ fn ring(s: &Screen, c: &Colours, p: &mut Picture, [x, y]: [i32; 2], value: Optio
     }
     for (mark, colour) in marks.iter().zip(&c.zones[1..]) {
         let (sin, cos) = at(*mark).to_radians().sin_cos();
-        let ends = [radius - 0.9 * wide, radius + 0.9 * wide].map(|r| [middle[0] + r * cos, middle[1] + r * sin]);
+        // As long as the ring is thick: nothing stands out, and "100°" has its room.
+        let ends = [radius - 0.5 * wide, radius + 0.5 * wide].map(|r| [middle[0] + r * cos, middle[1] + r * sin]);
         p.line(&ends, 2.0 * s.scale, *colour);
     }
-    let number = Words::new(&format!("{value}{sign}"), 12.0 * s.scale, s.px(RING));
+    let number = Words::new(&format!("{value}{sign}"), TEXT[0] * s.scale, s.px(RING));
     let more = if sign == "°" { s.px(1.5) } else { 0 }; // the small sign hangs at the number, which stands in the middle
     number.draw(p, x - number.w / 2 + more, y - number.h / 2 + s.px(1.0), c.panel[0]);
 }
@@ -485,14 +479,14 @@ mod tests {
     }
 
     #[test]
-    fn the_pin_is_big_enough_in_the_corner_and_touches_no_word() {
+    fn the_pin_is_big_enough_in_the_corner_and_touches_no_word_and_no_button() {
         let none: Numbers = [[None; 2]; 5];
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
             let s = Screen { scale, ..S };
             for (numbers, open) in [WHOLE, WINDOWS, none].into_iter().flat_map(|n| [(n, false), (n, true)]) {
                 let (t, _) = rested(open, numbers);
-                let [x, y, w, h] = t.areas(&s)[1].rect;
-                assert!(w >= s.px(24.0) && h >= s.px(24.0) && x >= 0 && x <= s.px(24.0) && y >= 0 && y <= s.px(20.0));
+                let ([x, y, w, h], row, [wide, high]) = (t.areas(&s)[1].rect, t.areas(&s)[0].rect, t.size(&s).unwrap());
+                assert!(w >= s.px(32.0) && h >= s.px(32.0) && x + w + s.px(8.0) == wide && y + h + s.px(8.0) == high && row[0] + row[2] < x);
                 let mut p = Picture::new(1000, 1000);
                 draw(&s, t.heat().unwrap(), &DARK, &mut p, [0, 0], t.openness(), open, [false; 2], &[[0.0; 2]; 5]);
                 let free = (y..y + h).all(|row| (x..x + w).all(|col| p.px[(row * p.w + col) as usize] == 0));
@@ -524,12 +518,12 @@ mod tests {
         let half = picture(&t, &S, &DARK);
         *t.added.get_mut() = Some((S.scale, &DARK as *const _, Picture::new(1, 1))); // as if there were nothing to add
         let bare = picture(&t, &S, &DARK);
-        let row = (high - BUTTON as i32) * 1000..high * 1000;
+        let row = (high - FOOT as i32) * 1000..high * 1000;
         assert!(half.px[row.start as usize..row.end as usize] == bare.px[row.start as usize..row.end as usize], "cut off at the row");
         // Where only the big panel has something: its column of the last hour.
         let most = |p: &Picture| {
             let columns = big - (SIDE + LINE) as i32..wide - SIDE as i32;
-            (TOP as i32..(TOP + HEAD + ROW) as i32).flat_map(|y| columns.clone().map(move |x| (y * 1000 + x) as usize)).map(|n| p.px[n] >> 24).max().unwrap()
+            (TOP as i32..(TOP + ROW) as i32).flat_map(|y| columns.clone().map(move |x| (y * 1000 + x) as usize)).map(|n| p.px[n] >> 24).max().unwrap()
         };
         assert!(most(&bare) == 0 && most(&half) > 0 && most(&half) < most(&rest), "{} of {}", most(&half), most(&rest));
     }
@@ -542,7 +536,7 @@ mod tests {
         t.pinned = true;
         let on = picture(&t, &S, &LIGHT);
         assert!(off != on, "off and on differ");
-        let [x, y, w, h] = PIN.map(|v| v as i32);
+        let [x, y, w, h] = pin(&S, t.size(&S).unwrap());
         let inside = (y..y + h).flat_map(|row| (x..x + w).map(move |col| (row * 1000 + col) as usize));
         let covered = |p: &Picture| inside.clone().filter(|n| p.px[*n] >> 24 > 128).count();
         assert!(covered(&on) > covered(&off) * 5 / 4, "filled and not only another colour: {} and {}", covered(&off), covered(&on));
@@ -573,14 +567,14 @@ mod tests {
         }
     }
 
-    /// Through the Instance, as the host drives it: the header, a gauge, and from one button to the other.
+    /// Through the Instance, as the host drives it: a name, a gauge, and from one button to the other.
     #[test]
     fn a_press_beside_the_buttons_or_on_the_other_one_does_nothing() {
         let (mut one, now): (Instance, _) = (list::all().make("temperatures", &Value::Null).unwrap(), Instant::now());
         one.update(&signs(WHOLE), now).unwrap();
         let [w, h] = one.size(&S).unwrap();
-        let (pin, row, header, gauge) = ([20, 18], [w - 20, h - 15], [80, 18], [140, 52]);
-        for (from, to) in [(header, header), (gauge, gauge), (header, pin), (gauge, row), (pin, row), (row, pin)] {
+        let (pin, row, name, gauge) = ([w - 20, h - 20], [40, h - 20], [80, 18], [160, 52]);
+        for (from, to) in [(name, name), (gauge, gauge), (name, pin), (gauge, row), (pin, row), (row, pin)] {
             one.button(&S, true, Some(from), now).unwrap();
             one.button(&S, false, Some(to), now).unwrap();
             assert_eq!(one.state(), json!({"open": false}), "from {from:?} to {to:?}");

@@ -10,6 +10,8 @@ mod glass;
 mod heat;
 mod island;
 mod link;
+mod look;
+mod news;
 mod settings;
 mod signs;
 mod taskbar;
@@ -56,13 +58,25 @@ drift-taskbar --hidden   Starts without the window, as with the computer.
 drift-taskbar --quit     Ends Drift Taskbar. The Windows taskbar is normal again.
 drift-taskbar --undo     Puts everything back that Drift Taskbar changed in Windows:
                          ends it, shows the normal taskbar, gives your own setting
-                         for hiding back, removes the startup entry, and sets the
-                         look to Standard. Your other choices stay.
+                         for hiding and size back, removes the startup entry, and
+                         sets the look to Standard. Your other choices stay.
 
 --quit and --undo end with 0 when the taskbar is normal, and with 1 when it is not.
 Then see Recovery steps.txt in the folder of the program.
 "
 );
+
+/// If a change belongs to another look than the one that was chosen.
+fn goes_back(what: What, wish: &drift_common::Wish, cut: bool) -> bool {
+    let glass = wish.look == "glass";
+    match what {
+        What::Taskbar => !cut,
+        What::AutoHide => glass || !wish.autohide,
+        What::Glass => !glass,
+        What::Size => glass || !wish.small,
+        What::Startup => false,
+    }
+}
 
 /// One at a time: two would overwrite each other's list. Windows frees this however the program ends.
 fn alone(milliseconds: u32) -> bool {
@@ -76,6 +90,7 @@ fn open() -> Option<Changes> {
 
 fn undo(which: impl Fn(What) -> bool) -> bool {
     let normal = taskbar::clear(); // even if the list is lost
+    glass::grow::tidy();
     open().is_some_and(|c| c.undo(which).is_ok()) && normal
 }
 
@@ -162,15 +177,14 @@ fn engine(changes: &Changes, asks: Receiver<settings::Ask>) -> bool {
         }
         // What belongs to another look goes back first. So the original that is saved next is always the person's own setting.
         ready = ready.and_then(|_| {
-            changes.undo(|w| match w {
-                What::Taskbar => !cut,
-                What::AutoHide => glass || !wish.autohide,
-                What::Glass => !glass,
-                What::Startup => false,
-            })
+            changes.undo(|w| goes_back(w, &wish, cut))
         });
         if cut {
             ready = ready.and_then(|_| changes.make(What::Taskbar, || Ok(())));
+        }
+        // Only once, so a change in Windows' own settings stays.
+        if wish.small && !glass && !changes.has(What::Size) {
+            ready = ready.and_then(|_| changes.set_small());
         }
         let look = if cut && ready.is_ok() { wish.look.as_str() } else { "standard" };
         // Only once per wish, so a change in Windows' own settings stays. And when Explorer made a new taskbar: that one only knows what the old one wrote
@@ -206,7 +220,7 @@ fn engine(changes: &Changes, asks: Receiver<settings::Ask>) -> bool {
             finder.apply(look, wish.autohide);
         }
         if let Some(dock) = &mut dock {
-            (dock.always, dock.parts) = (wish.motion, wish.parts);
+            dock.wish(wish.motion, wish.parts);
             dock.work(changes, &bars, Duration::from_millis(200));
         }
         // The same 200 ms, in small steps while the bar can slide. A normal taskbar needs no looking after.
@@ -275,7 +289,10 @@ fn main() {
             undo(What::temporary)
         },
         // The last part is for one that was ended by force together with its watchdog.
-        ("--quit", _) => app::end_running() && open().is_some_and(|c| c.undo(What::temporary).is_ok()),
+        ("--quit", _) => app::end_running() && {
+            glass::grow::tidy();
+            open().is_some_and(|c| c.undo(What::temporary).is_ok())
+        },
         // For uninstalling: also the startup entry, and a later start stays normal.
         ("--undo", _) => {
             let gone = app::end_running();
@@ -318,6 +335,16 @@ mod tests {
         assert!(!hangs(&beats, limit, || false), "ended");
         let (_still_open, beats) = channel();
         assert!(hangs(&beats, limit, || false), "silent");
+    }
+
+    #[test]
+    fn the_size_of_the_taskbar_goes_back_with_glass_and_with_normal_and_stays_in_the_other_looks() {
+        for look in ["standard", "rounded", "dock", "glass"] {
+            for small in [true, false] {
+                let wish = drift_common::Wish { small, ..drift_common::Wish::default().with(look) };
+                assert_eq!(goes_back(What::Size, &wish, false), look == "glass" || !small, "{look}, small {small}");
+            }
+        }
     }
 
     #[test]
